@@ -253,6 +253,8 @@ fn check_summary(b: &BillingSummary) -> Result<(), CoreError> {
     }
     for r in &b.rows {
         check_date(&r.day, "a summary row date")?;
+        check_ref(&r.task_id, "a summary row's task")?;
+        check_plain(&r.task_name, MAX_NAME * 4, "a summary row's task name")?;
         let secs = [r.exact_secs, r.pause_secs, r.billable_secs];
         if secs.iter().any(|s| !(0..=MAX_ROW_SECS).contains(s)) {
             return Err(bad("a billing summary row is out of range"));
@@ -284,6 +286,42 @@ pub(crate) const MAX_EPOCH: u64 = 1 << 40;
 pub const MAX_SUBTASK_TAG_ENTRIES: usize = 10_000;
 /// As many tags as a task may carry.
 const MAX_TASK_TAGS: usize = 64;
+/// A reference to another record (a task, a subtask), or a word naming a kind of change, in a synced record. Twice the
+/// longest id the app makes, so no record this or an earlier version wrote is refused.
+const MAX_REF_LEN: usize = 128;
+/// What a line in the record of changes may name: a record's id, or a backup's or version's file name.
+const MAX_AUDIT_SUBJECT: usize = 256;
+/// The before and after of a line in the record of changes, as JSON. What the app writes there is a few names and
+/// figures, a few hundred bytes; this leaves room for any of them while keeping one line from carrying megabytes.
+pub(crate) const MAX_AUDIT_VALUE_BYTES: usize = 64 * 1024;
+/// Fields of a later version a record carries along (`Extra`), as JSON.
+pub(crate) const MAX_EXTRA_BYTES: usize = 64 * 1024;
+
+/// The size of a value as JSON, or more than any limit when it can't be written.
+fn json_len<T: serde::Serialize + ?Sized>(v: &T) -> usize {
+    serde_json::to_vec(v).map_or(usize::MAX, |b| b.len())
+}
+
+fn check_json_size<T: serde::Serialize + ?Sized>(
+    v: &T,
+    max: usize,
+    what: &str,
+) -> Result<(), CoreError> {
+    if json_len(v) > max {
+        Err(bad(format!("{what} is too large")))
+    } else {
+        Ok(())
+    }
+}
+
+/// An id a record points at: not empty, and not longer than any the app makes.
+fn check_ref(id: &str, what: &str) -> Result<(), CoreError> {
+    if id.is_empty() || id.len() > MAX_REF_LEN || id.chars().any(char::is_control) {
+        Err(bad(format!("{what} has an invalid length")))
+    } else {
+        Ok(())
+    }
+}
 
 /// `YYYY-MM-DD` in UTC, for naming a date in a message.
 fn day_text(t: Ts) -> String {
@@ -372,6 +410,11 @@ pub(crate) fn check_epoch(e: &EpochInfo, now: Ts) -> Result<(), CoreError> {
     check_plain(&e.restored_from, MAX_NAME, "a restored version's name")?;
     check_time(e.at, now, "a restored version's date")?;
     check_time(e.base_taken_at, now, "a restored version's date")
+}
+
+/// More records than any reader takes from one file.
+pub(crate) fn too_many_records(s: &Shared) -> bool {
+    check_record_count(s).is_err()
 }
 
 fn check_record_count(s: &Shared) -> Result<(), CoreError> {
@@ -802,9 +845,22 @@ fn check_task_record(key: &str, t: &Task, now: Ts) -> Result<(), CoreError> {
     if t.subtask_tags.len() > MAX_SUBTASK_TAG_ENTRIES {
         return Err(bad("a task has too many subtasks with tags of their own"));
     }
+    if let Some(active) = &t.active_subtask {
+        check_ref(active, "a task's active subtask")?;
+    }
+    check_json_size(
+        &t.extra,
+        MAX_EXTRA_BYTES,
+        "a task's fields from a later version",
+    )?;
     for (id, entry) in &t.subtask_tags {
         check_subtask_key(id)?;
         check_stamp(&entry.stamp, now)?;
+        check_json_size(
+            &entry.extra,
+            MAX_EXTRA_BYTES,
+            "a subtask's fields from a later version",
+        )?;
         if let Some(list) = &entry.tags {
             if list.len() > MAX_TASK_TAGS {
                 return Err(bad("a subtask has too many tags"));
@@ -828,6 +884,16 @@ pub(crate) fn check_subtask_key(id: &str) -> Result<(), CoreError> {
 
 fn check_segment_record(key: &str, seg: &Segment, now: Ts) -> Result<(), CoreError> {
     check_key(key, &seg.id)?;
+    check_ref(&seg.task_id, "a segment's task")?;
+    check_ref(&seg.device_id, "a segment's device")?;
+    if let Some(sub) = &seg.subtask_id {
+        check_ref(sub, "a segment's subtask")?;
+    }
+    check_json_size(
+        &seg.extra,
+        MAX_EXTRA_BYTES,
+        "a segment's fields from a later version",
+    )?;
     check_time(seg.start, now, "a segment start")?;
     if let Some(end) = seg.end {
         check_time(end, now, "a segment end")?;
@@ -878,6 +944,7 @@ fn check_span(start: Ts, end: Ts, now: Ts, what: &str) -> Result<(), CoreError> 
 
 fn check_gap_record(key: &str, g: &IdleGap, now: Ts) -> Result<(), CoreError> {
     check_key(key, &g.id)?;
+    check_ref(&g.task_id, "time away's task")?;
     check_span(g.start, g.end, now, "time away")?;
     check_stamp(&g.decision_stamp, now)
 }
@@ -929,7 +996,13 @@ fn check_prefix_record(device: &str, p: &DevicePrefix, now: Ts) -> Result<(), Co
 fn check_audit_record(key: &str, a: &AuditEntry, now: Ts) -> Result<(), CoreError> {
     check_key(key, &a.id)?;
     check_time(a.at, now, "an audit entry")?;
-    check_plain(&a.reason, MAX_NAME * 8, "an audit reason")
+    check_plain(&a.reason, MAX_NAME * 8, "an audit reason")?;
+    check_plain(&a.by, MAX_REF_LEN, "an audit entry's device")?;
+    check_plain(&a.entity, MAX_REF_LEN, "an audit entry's kind")?;
+    check_plain(&a.action, MAX_REF_LEN, "an audit entry's action")?;
+    check_plain(&a.entity_id, MAX_AUDIT_SUBJECT, "an audit entry's subject")?;
+    check_json_size(&a.before, MAX_AUDIT_VALUE_BYTES, "an audit entry")?;
+    check_json_size(&a.after, MAX_AUDIT_VALUE_BYTES, "an audit entry")
 }
 
 /// Used for the local file, where an unusable rate or rounding record is ignored when computing
@@ -1392,5 +1465,100 @@ mod tests {
             task.subtask_tags.insert(format!("s{i}"), fine());
         }
         assert!(check_shared(&many, c.now).is_err(), "too many entries");
+    }
+
+    /// What anyone who can write to a sync folder could plant: records whose size or references no device writes.
+    /// They stay out, and what the app itself writes stays in.
+    #[test]
+    fn oversized_or_overlong_synced_records_stay_out_and_real_ones_pass() {
+        let (mut s, _, t) = crate::billing::tests::fixture(None);
+        crate::billing::tests::seg(
+            &mut s,
+            &t,
+            "g1",
+            "2026-03-01T09:00:00Z",
+            "2026-03-01T10:00:00Z",
+        );
+        let now = Ts::parse("2026-04-01T00:00:00Z").unwrap();
+        let entry = |before: Value, after: Value| AuditEntry {
+            id: "a1".into(),
+            at: Ts::parse("2026-03-01T10:00:00Z").unwrap(),
+            by: "3f2b8f8e-1111-4111-8111-111111111111".into(),
+            entity: "segment".into(),
+            entity_id: "g1".into(),
+            action: "manualEntry".into(),
+            reason: "forgot to start".into(),
+            before,
+            after,
+        };
+        // As the app writes them, including a restore that names a version's file.
+        let mut fine = s.clone();
+        fine.audit_log.insert(
+            "a1".into(),
+            entry(
+                Value::Null,
+                json!({"rawStart": "2026-03-01T09:00:00Z", "rawEnd": "2026-03-01T10:00:00Z"}),
+            ),
+        );
+        let mut restore = entry(
+            Value::Null,
+            json!({"safetyCopy": "z-work-data.before-restore.db"}),
+        );
+        restore.id = "a2".into();
+        restore.entity_id = "20261008T100500Z--aaaaaaaa--pre-restore.json.gz".into();
+        fine.audit_log.insert("a2".into(), restore);
+        check_shared(&fine, now).unwrap();
+
+        let big = json!({ "blob": "x".repeat(MAX_AUDIT_VALUE_BYTES) });
+        let mut cases: Vec<(&str, Shared, RecordKind)> = Vec::new();
+        let mut a = s.clone();
+        a.audit_log
+            .insert("a1".into(), entry(Value::Null, big.clone()));
+        cases.push(("a huge after", a, RecordKind::Audit));
+        let mut a = s.clone();
+        a.audit_log
+            .insert("a1".into(), entry(big.clone(), Value::Null));
+        cases.push(("a huge before", a, RecordKind::Audit));
+        let mut a = s.clone();
+        let mut long = entry(Value::Null, Value::Null);
+        long.action = "x".repeat(MAX_REF_LEN + 1);
+        a.audit_log.insert("a1".into(), long);
+        cases.push(("an overlong action", a, RecordKind::Audit));
+        let mut a = s.clone();
+        a.tasks
+            .get_mut(&t)
+            .unwrap()
+            .extra
+            .insert("later".into(), big.clone());
+        cases.push((
+            "a task carrying megabytes of later fields",
+            a,
+            RecordKind::Task,
+        ));
+        let mut a = s.clone();
+        a.tasks.get_mut(&t).unwrap().active_subtask = Some("s".repeat(MAX_REF_LEN + 1));
+        cases.push(("an overlong active subtask", a, RecordKind::Task));
+        let mut a = s.clone();
+        a.segments.get_mut("g1").unwrap().subtask_id = Some("s".repeat(MAX_REF_LEN + 1));
+        cases.push(("an overlong segment subtask", a, RecordKind::Segment));
+        let mut a = s.clone();
+        a.segments.get_mut("g1").unwrap().task_id = "t".repeat(MAX_REF_LEN + 1);
+        cases.push(("an overlong segment task", a, RecordKind::Segment));
+        let mut a = s.clone();
+        a.segments
+            .get_mut("g1")
+            .unwrap()
+            .extra
+            .insert("later".into(), big);
+        cases.push((
+            "a segment carrying megabytes of later fields",
+            a,
+            RecordKind::Segment,
+        ));
+        for (what, data, kind) in cases {
+            let records = bad_records(&data, now);
+            assert_eq!(records.len(), 1, "{what}: {records:?}");
+            assert_eq!(records[0].kind, kind, "{what}");
+        }
     }
 }

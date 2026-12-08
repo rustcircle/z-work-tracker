@@ -1013,14 +1013,15 @@ describe('Analysis after a delete', () => {
     const u = mouse();
     boot(s);
     await u.click(await screen.findByRole('tab', { name: 'Analysis' }));
-    const pick = await screen.findByRole('combobox', { name: 'Task' });
-    await u.selectOptions(pick, report);
-    expect(pick).toHaveValue(report);
+    await u.click(await screen.findByText('Tasks: all'));
+    await u.click(within(screen.getByRole('group', { name: 'Tasks' })).getByRole('checkbox', { name: 'Quarterly report' }));
+    expect(screen.getByText('Tasks: Quarterly report')).toBeInTheDocument();
+    expect(report).not.toBe('');
     expect(screen.queryByText('No logged time here')).toBeNull();
     const { last } = await toFinal(u, 'Quarterly report');
     await u.click(button(last, 'Delete task'));
     await waitFor(() => expect(screen.queryByRole('article', { name: 'Quarterly report' })).toBeNull());
-    expect(screen.getByRole('combobox', { name: 'Task' })).toHaveValue('');
+    expect(screen.getByText('Tasks: all')).toBeInTheDocument();
     // Inbox zero still has time in the week, and it shows.
     expect(screen.queryByText('No logged time here')).toBeNull();
     expect(screen.queryByText(/with these filters/)).toBeNull();

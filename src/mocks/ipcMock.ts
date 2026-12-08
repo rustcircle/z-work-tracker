@@ -13,6 +13,7 @@ import { summaryCsv } from './summaryCsv';
 import { capAtPauseRequest, computePieces, effective, projectFigures, summaryPreview, taskTotals, unconfirmedSecs, type MockSegment, type PieceInput } from './pieces';
 import { sameJson } from '../lib/sameJson';
 import type {
+  AfterDraftTime,
   AuditEntry,
   AutostartInfo,
   AutostartState,
@@ -23,6 +24,7 @@ import type {
   CopySource,
   CorrectionInput,
   DataCounts,
+  ExportPeriod,
   ExportRequest,
   GapDecision,
   IdleGap,
@@ -961,6 +963,21 @@ function checkSelection(s: MockState, selection: SelectedEntry[] | null | undefi
   }
 }
 
+/** `ExportSource::for_period`: real days in order, at most ten years, known projects, and some time in it. */
+function checkPeriod(s: MockState, period: ExportPeriod | null, zone: string): void {
+  if (period === null) return;
+  const day = /^\d{4}-\d{2}-\d{2}$/;
+  if (!day.test(period.from) || !day.test(period.to)) throw err('validation', 'the first and last day must look like 2026-03-08');
+  if (period.to < period.from) throw err('validation', 'the last day must not be before the first');
+  if ((Date.parse(`${period.to}T00:00:00Z`) - Date.parse(`${period.from}T00:00:00Z`)) / 86_400_000 >= 3660) throw err('validation', 'that period is too long; export everything instead');
+  for (const id of period.projectIds) if (!s.projects.some((p) => p.id === id)) throw err('not_found', 'project not found');
+  const input = pieceInput(s);
+  const spans = computePieces(input, endOf(s)).map((p) => ({ taskId: p.taskId, projectId: s.tasks.find((t) => t.id === p.taskId)?.projectId ?? '', start: p.start, end: p.end, kind: p.kind }));
+  const book = new RateBook(s.projects, s.rates.filter((r) => !r.deleted));
+  const rows = taskDays(spans, zone, book, s.rounding.filter((r) => !r.deleted)).filter((r) => r.day >= period.from && r.day <= period.to && (period.projectIds.length === 0 || period.projectIds.includes(r.projectId)));
+  if (rows.length === 0) throw err('validation', `nothing is logged in that period${period.projectIds.length ? ' for those projects; choose other days or projects' : '; choose other days'}`);
+}
+
 /** `Segment::is_open`: no end and no recorded edit. A settled segment (see `settleSegments`) has no end of its own but is closed for everyone else. */
 const isOpen = (seg: Pick<MockSegment, 'end' | 'edit'>): boolean => seg.end === null && !seg.edit;
 
@@ -1145,6 +1162,32 @@ function phase2(s: MockState, cmd: string, a: Record<string, unknown>): unknown 
       s.segments.push(seg);
       addAudit(s, 'segment', id, 'manualEntry', reason, null, segJson(seg));
       return { id, snapshot: snapshot(s) };
+    }
+    case 'add_draft_time': {
+      // service.rs `add_draft_time`: every check comes before anything is written, so a refusal leaves the draft as it was.
+      const input = a.input as ManualEntryInput;
+      const then = a.then as AfterDraftTime;
+      const t = task(s, input.taskId);
+      if (t.state !== 'draft') throw err('illegal_transition', `cannot ${then === 'start' ? 'start' : 'save with time'} a task that is ${t.state}`);
+      if (then === 'start') checkColdFields(s, t);
+      if (!t.name.trim()) throw err('validation', 'Task name is required');
+      const project = s.projects.find((p) => p.id === t.projectId);
+      if (!project) throw err('validation', 'Project is required');
+      if (project.archived) throw err('validation', `project "${project.name}" is archived; restore it first`);
+      const [start, end] = checkRange(s, input.start, input.end);
+      const reason = cleanReason(input.reason);
+      if (!input.allowOverlap) refuseOverlap(overlapping(s, DEVICE_ID, null, start, end));
+      const id = newId(s, 'seg');
+      const seg: MockSegment = { id, taskId: input.taskId, deviceId: DEVICE_ID, start: toIso(start), end: toIso(end), provisionalEnd: null, manual: true, subtaskId: input.subtaskId ?? null, edit: null };
+      s.segments.push(seg);
+      addAudit(s, 'segment', id, 'manualEntry', reason, null, segJson(seg));
+      if (then === 'start') return { id, ...begin(s, t.id, 'draft', 'start') };
+      setState(t, 'paused', { kind: 'user' });
+      if (then === 'finish') {
+        setState(t, 'stopped', null);
+        t.stoppedAt = toIso(s.now);
+      }
+      return { id, autoPausedTaskId: null, autoPausedTaskName: null, snapshot: snapshot(s) };
     }
     case 'correct_segment': {
       const input = a.input as CorrectionInput;
@@ -1451,7 +1494,7 @@ export const READ_ONLY_BLOCKED: ReadonlySet<string> = new Set([
   'create_project', 'update_project', 'set_project_archived', 'delete_project',
   'create_task', 'update_task', 'patch_task', 'delete_draft', 'delete_task', 'start_task', 'resume_task', 'pause_task', 'stop_task',
   'save_shift', 'delete_shift', 'revert_shift_version', 'set_rate', 'delete_rate_version', 'set_rounding', 'delete_rounding', 'set_setting',
-  'add_manual_entry', 'correct_segment', 'void_segment', 'restore_segment', 'settle_lost_segment',
+  'add_manual_entry', 'add_draft_time', 'correct_segment', 'void_segment', 'restore_segment', 'settle_lost_segment',
   'decide_gap', 'mark_billable_pause', 'unmark_billable_pause', 'set_active_subtask', 'set_subtask_tags',
   'save_tag', 'delete_tag', 'save_template', 'delete_template', 'task_from_template',
   'create_summary', 'void_summary', 'set_device_prefix',
@@ -2183,6 +2226,12 @@ function dispatch(s: MockState, cmd: string, a: Record<string, unknown>): unknow
         throw err('validation', `invalid value for ${key}`);
       }
       if (key === 'remindPastShift' && typeof value !== 'boolean') throw err('validation', `invalid value for ${key}`);
+      if (key === 'defaultRate' && value !== null) {
+        const v = value as Record<string, unknown>;
+        if (typeof v !== 'object' || Object.keys(v).some((k) => k !== 'rateCents' && k !== 'currency') || !Number.isInteger(v.rateCents)) throw err('validation', `invalid value for ${key}`);
+        if ((v.rateCents as number) < 0 || (v.rateCents as number) > 1_000_000) throw err('validation', 'price per hour must be between 0 and 10000.00');
+        if (!isCurrency(v.currency as string)) throw err('validation', 'currency must be EUR or USD');
+      }
       (s.settings as Record<string, unknown>)[key] = value;
       return snapshot(s);
     }
@@ -2234,6 +2283,7 @@ function dispatch(s: MockState, cmd: string, a: Record<string, unknown>): unknow
       const request = a.request as ExportRequest;
       if (!isZone(request.dayZone)) throw err('validation', `unknown time zone: ${request.dayZone}`);
       checkSelection(s, request.selection, request.dayZone);
+      if (!request.selection) checkPeriod(s, request.period ?? null, request.dayZone);
       s.exports.push({ kind: cmd === 'export_xlsx' ? 'xlsx' : 'csv', request });
       return cmd === 'export_xlsx' ? '/mock/export.xlsx' : '/mock/export.csv';
     }

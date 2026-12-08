@@ -5,10 +5,12 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
   PatchReply,
   TaskExpected,
+  AfterDraftTime,
   AuditEntry,
   AutostartInfo,
   BackupInfo,
   CorrectionInput,
+  DraftTimeResult,
   ExportRequest,
   GapDecision,
   JoinChoice,
@@ -94,6 +96,8 @@ export const api = {
   // Manual entries and corrections. An `overlap` error means the span clashes with logged time; the page
   // may ask again with `allowOverlap`. Billed time can't change until its summary is voided.
   addManualEntry: (input: ManualEntryInput) => invoke<WithId>('add_manual_entry', { input }),
+  /** Time worked before a draft started, entered on it, and the draft started, paused or finished, in one step. */
+  addDraftTime: (input: ManualEntryInput, then: AfterDraftTime) => invoke<DraftTimeResult>('add_draft_time', { input, then }),
   correctSegment: (input: CorrectionInput) => invoke<Snapshot>('correct_segment', { input }),
   voidSegment: (id: string, reason: string) => invoke<Snapshot>('void_segment', { id, reason }),
   restoreSegment: (id: string, reason: string) => invoke<Snapshot>('restore_segment', { id, reason }),

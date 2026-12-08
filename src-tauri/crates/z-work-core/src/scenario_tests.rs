@@ -23,7 +23,7 @@ use crate::lease_io::{
 };
 use crate::machine::{RateInput, RoundingInput, ShiftInput, TaskExpected, TaskPatch};
 use crate::model::{PauseReason, RoundMethod, TaskState, Theme, VersionReason};
-use crate::service::span_text;
+use crate::service::{AfterDraftTime, span_text};
 use crate::summary::SummaryRequest;
 use crate::testkit::{Device, FakeCloud, LIMIT, doc, pinput, sync_all, tinput};
 use crate::time::Ts;
@@ -324,6 +324,11 @@ fn read_only_refuses_every_shared_change_and_allows_prefs() {
         ),
         ("delete_task", s.delete_task(&t2)),
         ("start_task", s.start_task(&t3).map(drop)),
+        (
+            "add_draft_time",
+            s.add_draft_time(&by_hand(&t3, 9), AfterDraftTime::Pause)
+                .map(drop),
+        ),
         ("resume_task", s.resume_task(&t4).map(drop)),
         ("stop_task", s.stop_task(&t4)),
         (

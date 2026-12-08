@@ -73,7 +73,8 @@ describe('tags on the new-task form', () => {
     boot(s);
     await user.click(await screen.findByRole('button', { name: 'New task' }));
     const form = screen.getByRole('form', { name: 'New task' });
-    expect(within(form).queryByRole('checkbox')).toBeNull();
+    // No tag checkboxes: the only one is for time already worked.
+    expect(within(form).getAllByRole('checkbox').filter((c) => !c.closest('[data-testid="earlier-time"]'))).toEqual([]);
     expect(within(form).getByText(/No tags yet/)).toBeVisible();
     await user.type(within(form).getByRole('textbox', { name: 'Task name' }), 'No tags exist');
     await user.selectOptions(within(form).getByRole('combobox', { name: 'Project' }), 'p1');

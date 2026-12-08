@@ -5,7 +5,8 @@
 """Generate every zWorkTracker icon from the master, assets/logo/logo.svg.
 
 Run from the repo root:  uv run assets/logo/build-icons.py
-The logo is the clock alone on a transparent canvas (no tile). Renderer: resvg (resvg-py wheel). The logo and favicon SVGs are derived mechanically from the
+The logo is the clock alone on a transparent canvas (no tile), except in the macOS .icns, where it sits on a full-bleed tile
+(see TILE) so that macOS 26 and later show it edge to edge instead of on a grey plate. Renderer: resvg (resvg-py wheel). The logo and favicon SVGs are derived mechanically from the
 element ids (wl-b-*) in logo.svg; nothing is drawn by hand. Output is deterministic.
 The .icns needs macOS iconutil; on other systems the existing icon.icns is left untouched.
 """
@@ -58,6 +59,22 @@ def derive_favicon(out):
     for i, hue in enumerate(FAV_HUES): by_id(r, f"wl-b-arc{i}").set("stroke", hue)
     prune_defs(r); write(r, out)
 
+# macOS 26 and later put an icon that is not a full square on a grey plate, so the clock looks small inside a square.
+# The macOS icon is therefore the same clock on a full-bleed tile, which macOS masks to its own rounded shape. Windows,
+# the site and the Store keep the clock alone: they show it as drawn.
+TILE = ("#6d28d9", "#2e1065")
+
+def tiled(make, out):
+    """The art `make` writes, on a full-bleed square in TILE's purple, without the dark outline the tile makes redundant."""
+    make(out)
+    r = ET.parse(out).getroot()
+    defs = r.find(q("defs"))
+    g = ET.SubElement(defs, q("linearGradient"), {"id": "wl-b-tile", "gradientUnits": "userSpaceOnUse", "x1": "0", "y1": "0", "x2": "512", "y2": "512"})
+    ET.SubElement(g, q("stop"), {"stop-color": TILE[0]}); ET.SubElement(g, q("stop"), {"offset": "1", "stop-color": TILE[1]})
+    r.insert(list(r).index(defs) + 1, ET.Element(q("rect"), {"id": "wl-b-tile-bg", "width": "512", "height": "512", "fill": "url(#wl-b-tile)"}))
+    if any(e.get("id") == "wl-b-outline" for e in r.iter()): drop(r, "wl-b-outline")
+    write(r, out)
+
 def render(svg, size, out=None, background=None):
     png = bytes(resvg_py.svg_to_bytes(svg_path=str(svg), width=size, height=size, background=background))
     if out: out.parent.mkdir(parents=True, exist_ok=True); out.write_bytes(png)
@@ -85,7 +102,9 @@ def main():
                  "icon_128x128@2x": 256, "icon_256x256": 256, "icon_256x256@2x": 512, "icon_512x512": 512, "icon_512x512@2x": 1024}
         with tempfile.TemporaryDirectory() as t:
             iconset = Path(t) / "icon.iconset"
-            for n, s in names.items(): render(src(s), s, iconset / f"{n}.png")
+            big, small = Path(t) / "tile.svg", Path(t) / "tile-small.svg"
+            tiled(lambda o: o.write_text(MASTER.read_text()), big); tiled(derive_favicon, small)
+            for n, s in names.items(): render(small if s <= SMALL else big, s, iconset / f"{n}.png")
             subprocess.run(["iconutil", "-c", "icns", str(iconset), "-o", str(ICONS / "icon.icns")], check=True)
     else:
         print("skipped icon.icns (needs macOS iconutil)")

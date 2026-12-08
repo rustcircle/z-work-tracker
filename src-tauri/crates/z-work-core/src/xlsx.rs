@@ -664,14 +664,8 @@ fn write_adjustments_sheet(
 /// Builds the workbook bytes.
 pub fn build(source: &ExportSource, request: &ExportRequest) -> Result<Vec<u8>, CoreError> {
     let tz: Tz = parse_zone(&request.day_zone)?;
-    let narrowed;
-    let source = match &request.selection {
-        Some(entries) => {
-            narrowed = source.narrowed(tz, entries)?;
-            &narrowed
-        }
-        None => source,
-    };
+    let scoped = source.scoped(tz, request)?;
+    let source = scoped.as_ref().unwrap_or(source);
     let st = Styles::new();
     let mut wb = Workbook::new();
     write_labor_sheet(wb.add_worksheet(), source, &request.day_zone, tz, &st)?;
@@ -686,10 +680,26 @@ pub fn build(source: &ExportSource, request: &ExportRequest) -> Result<Vec<u8>, 
         used.push("Earnings".to_owned());
         write_earnings_sheet(wb.add_worksheet(), source, &request.day_zone, tz, &st)?;
     }
-    // A selection's analysis sheets are worked out here from its own entries. Sheets sent by the UI
-    // describe everything logged, so they are never used for one.
+    // The analysis sheets of a selection or a period are worked out here from its own rows. Sheets sent
+    // by the UI describe everything logged, or the Analysis tab's view, so they are never used for one.
     let selection_sheets;
-    let sheets: &[AnalyticsSheet] = if let Some(count) = source.selected_count() {
+    let sheets: &[AnalyticsSheet] = if let Some(period) = source.period() {
+        let sheet = wb.add_worksheet();
+        sheet.set_name("About this export").map_err(err)?;
+        used.push("About this export".to_owned());
+        sheet
+            .write_string(0, 0, format!("This export covers {}, with days in {}. Time and money on every sheet cover that period only, and a segment that crosses its first or last midnight is cut there.", period.describe(), request.day_zone))
+            .map_err(err)?;
+        sheet
+            .write_string(1, 0, "The Subtasks column on the first sheet shows each task's full subtask list and ticks as of the export, which can include subtasks worked outside the period.")
+            .map_err(err)?;
+        sheet
+            .write_string(2, 0, "The analysis sheets run over the same period, with the Analysis tab's rules for a range of days.")
+            .map_err(err)?;
+        selection_sheets =
+            crate::analytics::period_sheets(source, &request.day_zone, period.from, period.to)?;
+        &selection_sheets
+    } else if let Some(count) = source.selected_count() {
         let sheet = wb.add_worksheet();
         sheet.set_name("About this selection").map_err(err)?;
         used.push("About this selection".to_owned());
@@ -857,6 +867,7 @@ pub(crate) mod tests {
                 },
             ],
             selection: None,
+            period: None,
         };
         (src, req)
     }

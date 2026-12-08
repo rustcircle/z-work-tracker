@@ -225,3 +225,12 @@
 .a-bar-tick { position: absolute; top: -1px; bottom: -1px; width: 0; border-left: 2px solid var(--text); }
 .a-field-label { font-size: 12px; color: var(--text-muted); }
 .a-tag-hint { font-size: 12px; }
+.a-check-all { font-weight: 600; padding-bottom: 4px; border-bottom: 1px solid var(--border); }
+.a-menu-group { border: 0; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.a-menu-group legend { font-size: 12px; color: var(--text-muted); padding: 0; margin: 4px 0 2px; display: inline-flex; align-items: center; gap: 6px; }
+.a-menu-group .a-check { padding-left: 16px; }
+.a-all-tasks { max-height: 480px; }
+.a-all-tasks th[scope='row'], .a-all-tasks th[scope='rowgroup'], .a-all-tasks thead th:first-child { text-align: left; }
+.a-all-project th, .a-all-project td { background: var(--surface-alt); font-weight: 600; }
+.a-all-task { padding-left: 24px !important; font-weight: 400; }
+.a-all-total th, .a-all-total td { font-weight: 700; border-top: 2px solid var(--border-strong); }

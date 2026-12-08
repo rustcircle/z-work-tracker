@@ -2264,15 +2264,16 @@ pub fn selection_sheets(
     .sheets())
 }
 
-#[cfg(test)]
-pub(crate) fn period_sheets(
+/// The analysis sheets of a whole period, as the Analysis tab shows it for that range. An export of a period
+/// reads these from data already cut down to its days and projects (`ExportSource::for_period`).
+pub fn period_sheets(
     source: &ExportSource,
     zone: &str,
     from: NaiveDate,
     to: NaiveDate,
-) -> Vec<AnalyticsSheet> {
-    let tz = parse_zone(zone).unwrap();
-    metrics(source, zone, tz, from, to, None).sheets()
+) -> Result<Vec<AnalyticsSheet>, CoreError> {
+    let tz = parse_zone(zone)?;
+    Ok(metrics(source, zone, tz, from, to, None).sheets())
 }
 
 #[cfg(test)]
@@ -2867,7 +2868,7 @@ mod tests {
         let sheets = if src.only.is_some() {
             selection_sheets(src, ZONE).unwrap()
         } else {
-            period_sheets(src, ZONE, date(from), date(to))
+            period_sheets(src, ZONE, date(from), date(to)).unwrap()
         };
         json!({
             "name": name, "zone": ZONE, "now": src.now.secs(), "from": from, "to": to,
@@ -3105,6 +3106,7 @@ mod tests {
                 contains_prices: false,
             }],
             selection: Some(vec![entry("write", "2026-03-02")]),
+            period: None,
         };
         let bytes = xlsx::build(&full, &request).unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -3162,6 +3164,7 @@ mod tests {
             segment_shifts: sent,
             analytics: Vec::new(),
             selection: Some(vec![entry("write", "2026-03-03")]),
+            period: None,
         };
         let bytes = xlsx::build(&full, &request).unwrap();
         let dir = tempfile::tempdir().unwrap();

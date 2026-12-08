@@ -31,7 +31,7 @@ All boundary lookups go through one file, `src/features/zones/geo.ts`, and the m
 | Component | Licence | Used for | Note |
 |---|---|---|---|
 | [SQLite](https://sqlite.org/) 3.54.1, the `sqlite3.c` amalgamation in `libsqlite3-sys` 0.39.1 | Public domain ([sqlite.org/copyright.html](https://sqlite.org/copyright.html)) | The local store, `z-work-data.db` | Compiled from C into the app on every build, the same version on every system. The app doesn't use the operating system's SQLite |
-| `rusqlite` 0.41.1 and `libsqlite3-sys` 0.39.1, © 2014 The rusqlite developers | MIT | Rust's access to SQLite | Licence text below |
+| `rusqlite` 0.43.0 and `libsqlite3-sys` 0.40.0, © 2014 The rusqlite developers | MIT | Rust's access to SQLite | Licence text below |
 
 ### rusqlite and libsqlite3-sys licence
 

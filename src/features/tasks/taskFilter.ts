@@ -1,20 +1,20 @@
 // One task filter for the task list, the Timeline and Analysis: free text against the name and the
-// description's plain text (case and accent insensitive), AND a project, AND tags (any of those chosen).
+// description's plain text (case and accent insensitive), AND projects (any of those chosen), AND tags (any of those chosen).
 import { docPlainText, foldText } from '../../lib/docText';
 import type { Project, Task } from '../../lib/types';
 
 export interface TaskFilter {
   /** What was typed. Words are matched in order as one phrase, after folding case and accents. */
   text: string;
-  /** Empty means every project. */
-  projectId: string;
+  /** Empty means every project; otherwise tasks of any of these. */
+  projectIds: readonly string[];
   /** Empty means every task; otherwise tasks that carry at least one of these tags. */
   tagIds: readonly string[];
 }
 
-export const NO_TASK_FILTER: TaskFilter = { text: '', projectId: '', tagIds: [] };
+export const NO_TASK_FILTER: TaskFilter = { text: '', projectIds: [], tagIds: [] };
 
-export const isTaskFilterActive = (f: TaskFilter): boolean => f.text.trim() !== '' || f.projectId !== '' || f.tagIds.length > 0;
+export const isTaskFilterActive = (f: TaskFilter): boolean => f.text.trim() !== '' || f.projectIds.length > 0 || f.tagIds.length > 0;
 
 /** The text a task is searched in: name, description and its project's name, folded. Built once per task list. */
 const haystacks = new WeakMap<readonly Task[], Map<string, string>>();
@@ -38,7 +38,7 @@ export function matchingTaskIds(tasks: readonly Task[], projects: ReadonlyMap<st
   const text = needle === '' ? null : haystackOf(tasks, projects);
   const out = new Set<string>();
   for (const t of tasks) {
-    if (f.projectId !== '' && t.projectId !== f.projectId) continue;
+    if (f.projectIds.length > 0 && !f.projectIds.includes(t.projectId)) continue;
     if (f.tagIds.length > 0 && !t.tags.some((id) => f.tagIds.includes(id))) continue;
     if (text && !(text.get(t.id) ?? '').includes(needle)) continue;
     out.add(t.id);

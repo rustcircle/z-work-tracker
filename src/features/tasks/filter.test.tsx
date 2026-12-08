@@ -62,7 +62,18 @@ describe('the task filter', () => {
   it('filters by project, and says so when nothing matches', async () => {
     const user = await open();
     const bar = screen.getByTestId('task-filter-timeline');
-    await user.selectOptions(within(bar).getByRole('combobox', { name: 'Filter timeline by project' }), 'p-web');
+    const picker = within(bar).getByTestId('project-picker');
+    expect(picker.querySelector('summary')).toHaveTextContent('All projects');
+    await user.click(picker.querySelector('summary') as HTMLElement);
+    await user.click(within(bar).getByRole('checkbox', { name: 'Filter timeline by project: Website' }));
+    await waitFor(() => expect(entryNames()).toEqual(['Homepage layout']));
+    // A second project adds its tasks; All projects takes the filter off again.
+    await user.click(within(bar).getByRole('checkbox', { name: 'Filter timeline by project: Brand refresh' }));
+    await waitFor(() => expect(entryNames()).toContain('Logo concepts'));
+    expect(entryNames()).toContain('Homepage layout');
+    await user.click(within(bar).getByRole('checkbox', { name: 'All projects' }));
+    await waitFor(() => expect(within(bar).getByRole('checkbox', { name: 'Filter timeline by project: Website' })).not.toBeChecked());
+    await user.click(within(bar).getByRole('checkbox', { name: 'Filter timeline by project: Website' }));
     await waitFor(() => expect(entryNames()).toEqual(['Homepage layout']));
     await user.type(within(bar).getByRole('searchbox'), 'nothing like this');
     expect(await screen.findByText(/No logged time matches this filter/)).toBeVisible();

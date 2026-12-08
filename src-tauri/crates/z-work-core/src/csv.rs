@@ -61,14 +61,8 @@ pub fn build(source: &ExportSource, request: &ExportRequest) -> Result<String, C
     let day_zone: Tz = parse_zone(&request.day_zone)?;
     let my_zone: Tz = parse_zone(&request.my_zone)?;
     let client_zone: Option<Tz> = request.client_zone.as_deref().map(parse_zone).transpose()?;
-    let narrowed;
-    let source = match &request.selection {
-        Some(entries) => {
-            narrowed = source.narrowed(day_zone, entries)?;
-            &narrowed
-        }
-        None => source,
-    };
+    let scoped = source.scoped(day_zone, request)?;
+    let source = scoped.as_ref().unwrap_or(source);
 
     let mut header = vec![
         "record_type".to_owned(),
@@ -202,6 +196,16 @@ pub fn build(source: &ExportSource, request: &ExportRequest) -> Result<String, C
         let _ = write!(line, "{}\r\n", row.join(","));
         out.push_str(&line);
     }
+    if let Some(period) = source.period() {
+        out.push_str(&quote("period"));
+        out.push(',');
+        out.push_str(&quote(&format!(
+            "This export covers {}, with days in {}. Totals cover that period only.",
+            period.describe(),
+            request.day_zone
+        )));
+        out.push_str("\r\n");
+    }
     if let Some(count) = source.selected_count() {
         out.push_str(&quote("selection"));
         out.push(',');
@@ -231,6 +235,7 @@ mod tests {
             segment_shifts: Default::default(),
             analytics: vec![],
             selection: None,
+            period: None,
         }
     }
 

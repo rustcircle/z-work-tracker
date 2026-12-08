@@ -1021,8 +1021,10 @@ export function indexProblem(kind, bytes) {
  * once, or, if it came in chunks, when it ends), and accepted by `validate(kind, bytes)`, which returns null or why not (422, with the reason in the
  * body, and kept in `refused`: the name stays free for another try). The first one that passes is kept. A later one with the same bytes is answered
  * 200 and changes nothing, so that an upload sent twice (an answer lost on the way) is no failure; one with other bytes is 409. A kind with
- * `replace` is the opposite: each one that passes replaces the one before. With `peerGate` set to a path that is served, a PUT is taken only from an
- * address that has fetched that path: 403 for any other (review finding R5).
+ * `replace` is the opposite: each one that passes replaces the one before. With `peerGate` set to a path that is served, a PUT is taken only from the
+ * first address that fetched that path: 403 for any other (review finding R5). Only the first, so that another machine on the network that fetches
+ * the script too can't send a file of its own in the VM's place; if it got there first, the VM is refused, the log says who fetched it, and a new run
+ * starts clean.
  *
  * The server stops when `isComplete(received)` says so after an upload (by default, when every kind has one), after `timeoutMs`, when `signal`
  * aborts, or on `stop(reason)`; `finished` then says why, and what arrived and what was refused. A connection with nothing to do is kept open for
@@ -1048,7 +1050,9 @@ export function startServer({
   const kindAt = new Map(Object.entries(uploads).map(([kind, path]) => [path, kind]));
   const received = new Map();
   const refused = new Map();
+  /** Every address that fetched `peerGate`, for the record, and the first of them: the only one whose uploads are taken. */
   const fetchers = new Set();
+  let owner = null;
   let reason = null;
   let timer = null;
   let grace = null;
@@ -1078,7 +1082,10 @@ export function startServer({
       } catch (error) {
         return send(request, path, response, 500, 'The answer could not be made.\n', { detail: error instanceof Error ? error.message : String(error) });
       }
-      if (path === peerGate) fetchers.add(request.socket.remoteAddress ?? '');
+      if (path === peerGate) {
+        fetchers.add(request.socket.remoteAddress ?? '');
+        owner ??= request.socket.remoteAddress ?? '';
+      }
       return send(request, path, response, 200, body, { headers: { 'Content-Type': served.type } });
     }
     if (kind !== undefined) {
@@ -1091,8 +1098,11 @@ export function startServer({
   function receive(request, response, path, kind) {
     const rule = { limit, validate, replace: false, ...rules[kind] };
     const client = request.socket.remoteAddress ?? '';
-    if (peerGate !== null && !fetchers.has(client)) {
-      const why = `An upload is taken only from a PC that has fetched ${peerGate} from this server, and ${client || 'this address'} has not.`;
+    if (peerGate !== null && client !== owner) {
+      const why =
+        owner === null
+          ? `An upload is taken only from the PC that fetched ${peerGate} from this server, and none has yet.`
+          : `An upload is taken only from the PC that fetched ${peerGate} from this server first, ${owner}, and ${client || 'this address'} is another.`;
       return send(request, path, response, 403, `${why}\n`, { headers: { Connection: 'close' }, detail: why });
     }
     const declared = request.headers['content-length'];

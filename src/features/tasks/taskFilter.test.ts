@@ -66,12 +66,18 @@ describe('the task filter', () => {
   });
 
   it('combines text, project and tags with AND, and tags with any-of', () => {
-    expect(ids({ projectId: 'p1' })).toEqual(['a', 'b']);
+    expect(ids({ projectIds: ['p1'] })).toEqual(['a', 'b']);
     expect(ids({ tagIds: ['t-concept'] })).toEqual(['a', 'c']);
     expect(ids({ tagIds: ['t-concept', 't-revision'] })).toEqual(['a', 'b', 'c']);
-    expect(ids({ projectId: 'p1', tagIds: ['t-concept'] })).toEqual(['a']);
-    expect(ids({ text: 'directions', projectId: 'p1', tagIds: ['t-revision'] })).toEqual([]);
-    expect(ids({ text: 'directions', projectId: 'p1', tagIds: ['t-concept'] })).toEqual(['a']);
+    expect(ids({ projectIds: ['p1'], tagIds: ['t-concept'] })).toEqual(['a']);
+    expect(ids({ text: 'directions', projectIds: ['p1'], tagIds: ['t-revision'] })).toEqual([]);
+    expect(ids({ text: 'directions', projectIds: ['p1'], tagIds: ['t-concept'] })).toEqual(['a']);
+  });
+
+  it('keeps the tasks of any project chosen, and every task with none chosen', () => {
+    const p2 = ids({ projectIds: ['p2'] });
+    expect(ids({ projectIds: ['p1', 'p2'] })).toEqual([...(ids({ projectIds: ['p1'] }) ?? []), ...(p2 ?? [])].sort());
+    expect(ids({ projectIds: [] })).toEqual(ids({}));
   });
 
   it('collapses spaces in what was typed', () => {

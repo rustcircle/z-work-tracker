@@ -3,7 +3,7 @@ import { useMemo, useState } from 'react';
 import { useApp } from '../../app/store';
 import { api } from '../../lib/api';
 import { toSegs } from '../../lib/split';
-import { zoneLabel } from '../../lib/tz';
+import { dayOf, zoneLabel } from '../../lib/tz';
 import type { ExportRequest } from '../../lib/types';
 import { Button, Field, Modal, Segmented, Switch } from '../../components/ui';
 import { useSelection } from '../timeline/selection';
@@ -11,27 +11,44 @@ import { IconDownload } from '../../components/icons';
 import { buildAnalyticsSheets, historyScopeText } from '../analysis/sheets';
 import { useAnalysisView } from '../analysis/view';
 import { viewScopeText } from '../analysis/viewText';
-import { chosenZone } from '../billing/parts';
+import { ALL_PERIOD_KINDS, PeriodPicker, chosenZone, defaultPeriod } from '../billing/parts';
+import { labelOf, spanDays, type RangeSpec } from '../analysis/range';
+import { ProjectPicker, projectsSummary } from '../../components/ProjectPicker';
 import { PdfFields, usePdfForm } from './PdfExport';
 import { segmentShiftText } from './segmentShifts';
 import { errorMessage } from '../../lib/errorMessage';
 
 type Kind = 'xlsx' | 'csv' | 'pdf';
+type Scope = 'all' | 'period' | 'selected';
 
 /** Excel or CSV export of everything logged, cut into days in the chosen zone, or a PDF timesheet. */
 export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { snapshot, zones, nowSec, showError } = useApp();
   const sel = useSelection();
-  const [scopeChoice, setScopeChoice] = useState<'all' | 'selected' | null>(null);
+  const [scopeChoice, setScopeChoice] = useState<Scope | null>(null);
+  // The period and projects of a period's export. Null until chosen here: then the Analysis tab's, while it is open.
+  const [periodChoice, setPeriodChoice] = useState<RangeSpec | null>(null);
+  const [projectChoice, setProjectChoice] = useState<string[] | null>(null);
   const [wasOpen, setWasOpen] = useState(open);
-  // Each time the dialog opens it starts on the selected entries, if there are any.
+  const analysisView = useAnalysisView();
+  // Each time the dialog opens it starts on the selected entries, if there are any, and otherwise on the period the
+  // Analysis tab shows, while it is open. The period and projects follow that tab again until changed here.
   if (wasOpen !== open) {
     setWasOpen(open);
-    if (open) setScopeChoice(null);
+    if (open) {
+      setScopeChoice(null);
+      setPeriodChoice(null);
+      setProjectChoice(null);
+    }
   }
   const selectedCount = sel?.count ?? 0;
-  const scope: 'all' | 'selected' = scopeChoice ?? (selectedCount > 0 ? 'selected' : 'all');
+  const scope: Scope = scopeChoice ?? (selectedCount > 0 ? 'selected' : analysisView ? 'period' : 'all');
   const bySelection = scope === 'selected';
+  const today = dayOf(nowSec, zones.active);
+  const periodRange = periodChoice ?? analysisView?.range ?? defaultPeriod(today);
+  const periodProjects = (projectChoice ?? analysisView?.shown?.projectIds ?? analysisView?.filters.projectIds ?? []).filter((id) => snapshot.projects.some((p) => p.id === id));
+  const periodSpan = spanDays(periodRange);
+  const byPeriod = scope === 'period' && !bySelection;
   const picked = useMemo(() => (bySelection && sel ? { entries: sel.entries, zone: sel.zone } : null), [bySelection, sel]);
   const [kind, setKind] = useState<Kind>('xlsx');
   const [dayZone, setDayZone] = useState<string | null>(null);
@@ -40,7 +57,6 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ path: string | null } | null>(null);
   const pdf = usePdfForm(picked);
-  const analysisView = useAnalysisView();
 
   const includeEarnings = earnings ?? !snapshot.prefs.hideEarnings;
   const hidden = snapshot.prefs.hideEarnings;
@@ -71,9 +87,10 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
         clientZone: withClient ? zones.client : null,
         includeEarnings,
         segmentShifts: segmentShiftText(toSegs(snapshot, nowSec), snapshot.shifts),
-        // The backend works out a selection's analysis sheets from the selected entries, so none are sent.
-        analytics: kind === 'xlsx' && !picked ? buildAnalyticsSheets(snapshot, zone, nowSec).filter((s) => includeEarnings || !s.containsPrices) : [],
+        // The backend works out a selection's or a period's analysis sheets from its own rows, so none are sent.
+        analytics: kind === 'xlsx' && !picked && !byPeriod ? buildAnalyticsSheets(snapshot, zone, nowSec).filter((s) => includeEarnings || !s.containsPrices) : [],
         selection: picked ? picked.entries : null,
+        period: byPeriod ? { from: periodSpan.fromDay, to: periodSpan.toDay, projectIds: periodProjects } : null,
       };
       const path = await (kind === 'xlsx' ? api.exportXlsx(request) : api.exportCsv(request));
       setResult({ path });
@@ -108,10 +125,22 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
             setResult(null);
           }}
           options={[
-            { value: 'all', label: 'All in period' },
+            { value: 'all', label: 'Everything' },
+            { value: 'period', label: 'A period' },
             { value: 'selected', label: `Selected (${selectedCount})` },
           ]}
         />
+        {byPeriod && kind !== 'pdf' && (
+          <div className="settings-stack" data-testid="export-period">
+            <PeriodPicker range={periodRange} onChange={(r) => { setPeriodChoice(r); setResult(null); }} today={today} legend="Period" kinds={ALL_PERIOD_KINDS} presets />
+            <ProjectPicker projects={snapshot.projects} value={periodProjects} onChange={(ids) => { setProjectChoice(ids); setResult(null); }} label="Projects" menu={false} />
+            <p className="field-hint" data-testid="export-period-note">
+              The file holds {labelOf(periodRange.kind, periodSpan.fromDay, periodSpan.toDay)} ({periodSpan.fromDay} to {periodSpan.toDay}), {periodProjects.length === 0 ? 'all projects' : projectsSummary(snapshot.projects, periodProjects)}, with days cut in the zone below. A segment that crosses the first or last midnight is cut there.
+              {analysisView && periodChoice === null && projectChoice === null ? ' This is the period and projects of the Analysis tab.' : ''}
+            </p>
+          </div>
+        )}
+        {byPeriod && kind === 'pdf' && <p className="field-hint">The PDF timesheet has its own period and project below.</p>}
         {bySelection && selectedCount > 0 && (
           <p className="field-hint" data-testid="selection-scope-note">
             Only the {selectedCount} {selectedCount === 1 ? 'task' : 'tasks'} you selected on the Timeline go into the file, each for the day you selected it on. {kind === 'xlsx' ? 'The analysis sheets count those entries only, and an "About this selection" sheet says what the file is. The Subtasks column shows each task\'s full subtask list and ticks as of the export, which can include subtasks worked on days outside the selection; time and money cover the selection only. ' : kind === 'csv' ? 'A final "selection" row says so. ' : 'The timesheet says so. '}
@@ -120,7 +149,7 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
         )}
         {blocked && (
           <p className="bl-error" role="alert" data-testid="selection-empty">
-            Nothing is selected. Select entries on the Timeline, or choose All in period.
+            Nothing is selected. Select entries on the Timeline, or choose Everything or A period.
           </p>
         )}
         <Segmented
@@ -161,7 +190,7 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
             {kind === 'xlsx' && (
               <p className="field-hint">
                 The Excel file also holds analysis sheets for the same zone.
-                {picked ? '' : analysisView ? ` They use the period and filters of the Analysis tab, which is open: ${viewScopeText(snapshot, analysisView, zone)}.` : ` They cover ${historyScopeText(snapshot, zone, nowSec)}.`}
+                {picked ? '' : byPeriod ? ' They cover the same period and projects.' : analysisView ? ` They use the period and filters of the Analysis tab, which is open: ${viewScopeText(snapshot, analysisView, zone)}.` : ` They cover ${historyScopeText(snapshot, zone, nowSec)}.`}
               </p>
             )}
             {picked && <p className="field-hint">The days are the ones you selected, cut in {zoneLabel(picked.zone, nowSec)}.</p>}

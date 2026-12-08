@@ -1,6 +1,6 @@
 [package]
 name = "z-work-core"
-version = "1.4.0"
+version = "1.5.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "Tauri-independent core: state machine, persistence, sync merge, reports"
@@ -11,7 +11,7 @@ repository = "https://github.com/rustcircle/z-work-tracker"
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 chrono-tz = "0.10"
-rust_xlsxwriter = "0.102"
+rust_xlsxwriter = "0.105"
 pdf-writer = "0.15"
 png = "0.18"
 miniz_oxide = "0.9"
@@ -22,11 +22,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
-# The local store. `bundled` compiles SQLite (3.54.1 in libsqlite3-sys 0.39.1) into the app, the same on every system.
-rusqlite = { version = "0.41.1", default-features = false, features = ["bundled", "cache"] }
+# The local store. `bundled` compiles SQLite (3.54.1 in libsqlite3-sys 0.40.0) into the app, the same on every system.
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "cache"] }
 
 [target.'cfg(windows)'.dependencies]
-winreg = "0.55"
+winreg = "0.56"
 
 [dev-dependencies]
 proptest = "1"

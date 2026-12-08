@@ -30,7 +30,51 @@ pub struct ExportSource {
 pub struct Only {
     pub tz: Tz,
     pub keys: BTreeSet<(String, NaiveDate)>,
+    /// Set when the task-days are those of a period chosen in the Export dialog, not entries picked on the Timeline.
+    pub period: Option<PeriodScope>,
 }
+
+/// A period's export: its first and last day, and the names of the projects it was cut to (none for all of them).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeriodScope {
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+    pub projects: Vec<String>,
+}
+
+impl PeriodScope {
+    /// "2026-03-01 to 2026-03-31", with ", projects A and B" when it was cut to some.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let days = if self.from == self.to {
+            self.from.to_string()
+        } else {
+            format!("{} to {}", self.from, self.to)
+        };
+        match self.projects.as_slice() {
+            [] => format!("{days}, all projects"),
+            [one] => format!("{days}, project {one}"),
+            [rest @ .., last] => format!("{days}, projects {} and {last}", rest.join(", ")),
+        }
+    }
+}
+
+/// A period of days, and optionally some projects, to export instead of everything logged. The days are in
+/// the request's day zone. A segment that crosses the period's first or last midnight is cut there.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportPeriod {
+    /// `YYYY-MM-DD`, the first day kept.
+    pub from: String,
+    /// `YYYY-MM-DD`, the last day kept.
+    pub to: String,
+    /// Empty keeps every project.
+    #[serde(default)]
+    pub project_ids: Vec<String>,
+}
+
+/// The longest period an export can be cut to: ten years. A file of everything needs no period.
+const MAX_PERIOD_DAYS: i64 = 3660;
 
 /// One Timeline entry: one task on one day, the same unit as an Excel row.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -182,14 +226,103 @@ impl ExportSource {
             device_id: self.device_id.clone(),
             remote_devices: self.remote_devices.clone(),
             now: self.now,
-            only: Some(Arc::new(Only { tz, keys })),
+            only: Some(Arc::new(Only {
+                tz,
+                keys,
+                period: None,
+            })),
         })
     }
 
-    /// How many task-days a selection holds, or `None` when this is everything.
+    /// A copy holding the task-days of a period, of the chosen projects or of all of them, by way of
+    /// `narrowed`, so a period's file is cut and totalled exactly as a selection of the same rows would be.
+    pub fn for_period(&self, tz: Tz, period: &ExportPeriod) -> Result<Self, CoreError> {
+        let day = |raw: &str, field: &str| {
+            crate::validate::check_date(raw, field)?;
+            NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+                .map_err(|_| CoreError::Validation(format!("{field} is not a date")))
+        };
+        let from = day(&period.from, "the first day")?;
+        let to = day(&period.to, "the last day")?;
+        if to < from {
+            return Err(CoreError::Validation(
+                "the last day must not be before the first".into(),
+            ));
+        }
+        if (to - from).num_days() >= MAX_PERIOD_DAYS {
+            return Err(CoreError::Validation(
+                "that period is too long; export everything instead".into(),
+            ));
+        }
+        let mut names = Vec::new();
+        for id in &period.project_ids {
+            let project = self
+                .data
+                .projects
+                .get(id)
+                .filter(|p| !p.deleted)
+                .ok_or(CoreError::NotFound("project"))?;
+            names.push(project.name.clone());
+        }
+        let projects: BTreeSet<&str> = period.project_ids.iter().map(String::as_str).collect();
+        let end = |s: &Segment| self.end_of(s);
+        let entries: Vec<SelectedEntry> = task_days_of(&self.data, tz, pieces(&self.data, &end))
+            .into_iter()
+            .filter(|td| td.day >= from && td.day <= to)
+            .filter(|td| projects.is_empty() || projects.contains(td.project_id.as_str()))
+            .map(|td| SelectedEntry {
+                task_id: td.task_id,
+                day: td.day.format("%Y-%m-%d").to_string(),
+            })
+            .collect();
+        if entries.is_empty() {
+            return Err(CoreError::Validation(format!(
+                "nothing is logged in that period{}; choose other days{}",
+                if projects.is_empty() {
+                    ""
+                } else {
+                    " for those projects"
+                },
+                if projects.is_empty() {
+                    ""
+                } else {
+                    " or projects"
+                },
+            )));
+        }
+        let mut out = self.narrowed(tz, &entries)?;
+        if let Some(only) = out.only.as_mut() {
+            Arc::make_mut(only).period = Some(PeriodScope {
+                from,
+                to,
+                projects: names,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The source an Excel or CSV export reads: the selected entries, the chosen period, or everything.
+    pub fn scoped(&self, tz: Tz, request: &ExportRequest) -> Result<Option<Self>, CoreError> {
+        match (&request.selection, &request.period) {
+            (Some(entries), _) => self.narrowed(tz, entries).map(Some),
+            (None, Some(period)) => self.for_period(tz, period).map(Some),
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// The period this source was cut to, if it was.
+    #[must_use]
+    pub fn period(&self) -> Option<&PeriodScope> {
+        self.only.as_ref().and_then(|o| o.period.as_ref())
+    }
+
+    /// How many task-days a selection of Timeline entries holds, or `None` when this is everything or a period.
     #[must_use]
     pub fn selected_count(&self) -> Option<usize> {
-        self.only.as_ref().map(|o| o.keys.len())
+        self.only
+            .as_ref()
+            .filter(|o| o.period.is_none())
+            .map(|o| o.keys.len())
     }
 
     /// The parts of a stretch of a task's time inside the selection, one for each unbroken run of
@@ -498,6 +631,9 @@ pub struct ExportRequest {
     /// Export only these Timeline entries. Their days are in `day_zone`.
     #[serde(default)]
     pub selection: Option<Vec<SelectedEntry>>,
+    /// Export only this period, and these projects if any are named. Ignored with a selection.
+    #[serde(default)]
+    pub period: Option<ExportPeriod>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -847,6 +983,7 @@ pub(crate) mod tests {
                 segment_shifts: BTreeMap::new(),
                 analytics: Vec::new(),
                 selection: Some(vec![entry(&t, "2026-03-01")]),
+                period: None,
             };
             let csv = crate::csv::build(&src, &request).unwrap();
             assert!(!csv.contains("Secret"));
@@ -884,6 +1021,7 @@ pub(crate) mod tests {
                 segment_shifts: BTreeMap::new(),
                 analytics: Vec::new(),
                 selection: Some(vec![entry(&t, "2026-03-01")]),
+                period: None,
             };
             let only = src.narrowed(UTC, &[entry(&t, "2026-03-01")]).unwrap();
             assert_eq!(only.rows(UTC)[0].subtasks, "[x] Subtask of another day");
@@ -905,6 +1043,159 @@ pub(crate) mod tests {
             assert!(!strings.contains("Every sheet"));
         }
 
+        fn period(from: &str, to: &str, projects: &[&str]) -> ExportPeriod {
+            ExportPeriod {
+                from: from.into(),
+                to: to.into(),
+                project_ids: projects.iter().map(|p| (*p).to_owned()).collect(),
+            }
+        }
+
+        fn period_request(p: ExportPeriod) -> ExportRequest {
+            ExportRequest {
+                day_zone: "UTC".into(),
+                my_zone: "UTC".into(),
+                client_zone: None,
+                include_earnings: true,
+                segment_shifts: BTreeMap::new(),
+                analytics: Vec::new(),
+                selection: None,
+                period: Some(p),
+            }
+        }
+
+        #[test]
+        fn a_period_keeps_its_days_only_and_cuts_a_segment_at_its_last_midnight() {
+            let (src, t, other) = world();
+            let only = src
+                .for_period(UTC, &period("2026-03-02", "2026-03-02", &[]))
+                .unwrap();
+            assert_eq!(only.selected_count(), None, "a period is not a selection");
+            let scope = only.period().unwrap();
+            assert_eq!(scope.describe(), "2026-03-02, all projects");
+            let rows = only.rows(UTC);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].row.task_id, t);
+            // 09:00-10:00 and 23:50-24:00: the stretch into 3 March stops at midnight.
+            assert_eq!(rows[0].row.exact_secs, 3600 + 600);
+            let midnight = Ts::parse("2026-03-03T00:00:00Z").unwrap().secs();
+            assert!(
+                only.segments()
+                    .iter()
+                    .all(|s| s.effective_end.secs() <= midnight)
+            );
+            let full = src.rows(UTC);
+            let same = full
+                .iter()
+                .find(|x| x.row.task_id == t && x.row.day == rows[0].row.day)
+                .unwrap();
+            assert_eq!(rows[0].row.billable_secs, same.row.billable_secs);
+
+            let both = src
+                .for_period(UTC, &period("2026-03-01", "2026-03-31", &[]))
+                .unwrap();
+            assert_eq!(both.rows(UTC).len(), 4, "every task-day of March");
+            assert!(both.rows(UTC).iter().any(|r| r.row.task_id == other));
+        }
+
+        #[test]
+        fn a_period_can_be_cut_to_projects_and_names_them() {
+            let (mut src, t, _) = world();
+            let alpha = src.data.tasks[&t].project_id.clone();
+            let c = ctx("2026-01-01T00:00:00Z");
+            let beta = src
+                .data
+                .create_project(&c, &crate::machine::tests::project_input("Beta"))
+                .unwrap();
+            let elsewhere = src
+                .data
+                .create_task(&c, &task_input("Elsewhere", &beta))
+                .unwrap();
+            seg(
+                &mut src.data,
+                &elsewhere,
+                "e",
+                "2026-03-01T13:00:00Z",
+                "2026-03-01T14:00:00Z",
+            );
+            let only_beta = src
+                .for_period(UTC, &period("2026-03-01", "2026-03-31", &[&beta]))
+                .unwrap();
+            let rows = only_beta.rows(UTC);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].row.task_id, elsewhere);
+            assert_eq!(
+                only_beta.period().unwrap().describe(),
+                "2026-03-01 to 2026-03-31, project Beta"
+            );
+            let both = src
+                .for_period(UTC, &period("2026-03-01", "2026-03-01", &[&alpha, &beta]))
+                .unwrap();
+            let name = src.data.projects[&alpha].name.clone();
+            assert_eq!(
+                both.period().unwrap().describe(),
+                format!("2026-03-01, projects {name} and Beta")
+            );
+            assert_eq!(both.rows(UTC).len(), 3);
+        }
+
+        #[test]
+        fn an_empty_backwards_unknown_or_too_long_period_is_refused() {
+            let (src, _, _) = world();
+            for p in [
+                period("2026-05-01", "2026-05-31", &[]),
+                period("2026-03-02", "2026-03-01", &[]),
+                period("2026-03-01", "2026-03-31", &["no-such-project"]),
+                period("2016-01-01", "2026-12-31", &[]),
+                period("March", "2026-03-31", &[]),
+            ] {
+                assert!(src.for_period(UTC, &p).is_err(), "{p:?}");
+            }
+        }
+
+        #[test]
+        fn a_period_csv_says_so_and_holds_nothing_outside_it() {
+            let (src, _, _) = world();
+            let csv = crate::csv::build(
+                &src,
+                &period_request(period("2026-03-02", "2026-03-03", &[])),
+            )
+            .unwrap();
+            assert!(!csv.contains("Secret"), "Secret has time on 1 March only");
+            assert!(!csv.contains("2026-03-01"));
+            assert!(csv.lines().any(|l| l.starts_with("period,")));
+            assert!(csv.contains("2026-03-02 to 2026-03-03, all projects"));
+            assert!(!csv.contains("selection"));
+        }
+
+        #[test]
+        fn a_period_workbook_has_its_about_sheet_and_analysis_of_that_period() {
+            let (src, _, _) = world();
+            let dir = tempfile::tempdir().unwrap();
+            let zip = dir.path().join("p.xlsx");
+            let bytes = crate::xlsx::build(
+                &src,
+                &period_request(period("2026-03-01", "2026-03-02", &[])),
+            )
+            .unwrap();
+            std::fs::write(&zip, bytes).unwrap();
+            let read = |part: &str| {
+                let out = std::process::Command::new("unzip")
+                    .arg("-p")
+                    .arg(&zip)
+                    .arg(part)
+                    .output()
+                    .unwrap();
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            };
+            let book = read("xl/workbook.xml");
+            assert!(book.contains("About this export"));
+            assert!(!book.contains("About this selection"));
+            assert!(book.contains("KPI"), "analysis sheets are there: {book}");
+            let strings = read("xl/sharedStrings.xml");
+            assert!(strings.contains("This export covers 2026-03-01 to 2026-03-02, all projects"));
+        }
+
         /// The dialog and README say only Excel has this column. If CSV gains it, they must change.
         #[test]
         fn a_selected_csv_names_no_subtask() {
@@ -918,6 +1209,7 @@ pub(crate) mod tests {
                 segment_shifts: BTreeMap::new(),
                 analytics: Vec::new(),
                 selection: Some(vec![entry(&t, "2026-03-01")]),
+                period: None,
             };
             let csv = crate::csv::build(&src, &request).unwrap();
             assert!(!csv.contains("Subtask of another day"));
@@ -1008,6 +1300,7 @@ pub(crate) mod tests {
                     contains_prices: false,
                 }],
                 selection: Some(vec![entry(&t, "2026-03-01")]),
+                period: None,
             };
             let bytes = crate::xlsx::build(&src, &request).unwrap();
             assert!(bytes.starts_with(b"PK"));

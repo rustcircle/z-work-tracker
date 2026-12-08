@@ -1017,6 +1017,54 @@ impl Shared {
         self.begin(ctx, id, TaskState::Paused, "resume")
     }
 
+    /// Time worked before a draft was ever started, entered by hand on it: a task added after the work, or
+    /// one that already has time when its clock starts. The draft must be one that could start. Returns the
+    /// new segment's id. The draft stays a draft: `after_draft_time` or `start` says what it becomes, in the
+    /// same step, so a refusal of either leaves it as it was.
+    pub fn add_draft_time(
+        &mut self,
+        ctx: &Ctx<'_>,
+        input: &crate::adjust::ManualEntryInput,
+    ) -> Result<String, CoreError> {
+        let task = self.live_task(&input.task_id)?;
+        if task.state != TaskState::Draft {
+            return Err(CoreError::IllegalTransition {
+                action: "add time before starting",
+                state: task.state.label(),
+            });
+        }
+        self.check_startable(task)?;
+        self.add_manual_entry(ctx, input)
+    }
+
+    /// A draft that was given time by `add_draft_time` and is not started: it becomes paused, as if it had
+    /// been timed and paused, or stopped when `finish`. No segment opens and the clock never runs, so
+    /// nothing else that is running is paused.
+    pub fn after_draft_time(
+        &mut self,
+        ctx: &Ctx<'_>,
+        id: &str,
+        finish: bool,
+    ) -> Result<(), CoreError> {
+        let task = self.live_task(id)?;
+        if task.state != TaskState::Draft {
+            return Err(CoreError::IllegalTransition {
+                action: "save with time",
+                state: task.state.label(),
+            });
+        }
+        if !self.segments.values().any(|s| s.task_id == id) {
+            return Err(CoreError::Validation(
+                "enter the time worked before saving without starting".into(),
+            ));
+        }
+        self.set_state(ctx, id, TaskState::Paused, Some(PauseReason::User));
+        if finish {
+            self.stop(ctx, id)?;
+        }
+        Ok(())
+    }
+
     fn own_open_for(&self, task_id: &str, device: &str) -> Vec<String> {
         self.segments
             .values()
@@ -1542,6 +1590,33 @@ pub fn check_setting(key: &str, value: &Value) -> Result<(), CoreError> {
         "dailyTargetHours" | "weeklyTargetHours" => {
             if !value.is_null() {
                 clean_non_negative(value.as_f64().ok_or_else(invalid)?, key)?;
+            }
+        }
+        // The price a new project starts with, and that "apply to projects with no price" gives them (1.5).
+        // `{ "rateCents": 6000, "currency": "EUR" }`, or `null` for none. It is only ever copied into a
+        // project's own price versions, never read as a fallback, so every version works out the same earnings.
+        "defaultRate" => {
+            if !value.is_null() {
+                let obj = value.as_object().ok_or_else(invalid)?;
+                if obj.keys().any(|k| k != "rateCents" && k != "currency") {
+                    return Err(invalid());
+                }
+                let cents = obj
+                    .get("rateCents")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(invalid)?;
+                if !(0..=crate::validate::MAX_RATE_CENTS).contains(&cents) {
+                    return Err(CoreError::Validation(
+                        "price per hour must be between 0 and 10000.00".into(),
+                    ));
+                }
+                let currency = obj
+                    .get("currency")
+                    .and_then(Value::as_str)
+                    .ok_or_else(invalid)?;
+                if currency != "EUR" && currency != "USD" {
+                    return Err(CoreError::Validation("currency must be EUR or USD".into()));
+                }
             }
         }
         _ => return Err(CoreError::Validation(format!("unknown setting: {key}"))),
@@ -2421,6 +2496,39 @@ pub(crate) mod tests {
         assert!(s.set_setting(&c, "evil", json!(1)).is_err());
         assert!(s.set_setting(&c, "dailyTargetHours", json!(-1)).is_err());
         s.set_setting(&c, "dailyTargetHours", Value::Null).unwrap();
+    }
+
+    #[test]
+    fn a_default_rate_is_a_price_and_a_currency_or_nothing() {
+        let (mut s, _, _) = base();
+        let c = ctx("2026-01-01T00:00:00Z");
+        s.set_setting(
+            &c,
+            "defaultRate",
+            json!({"rateCents": 6000, "currency": "EUR"}),
+        )
+        .unwrap();
+        s.set_setting(
+            &c,
+            "defaultRate",
+            json!({"rateCents": 0, "currency": "USD"}),
+        )
+        .unwrap();
+        s.set_setting(&c, "defaultRate", Value::Null).unwrap();
+        for bad in [
+            json!({"rateCents": -1, "currency": "EUR"}),
+            json!({"rateCents": 1_000_001, "currency": "EUR"}),
+            json!({"rateCents": 60.5, "currency": "EUR"}),
+            json!({"rateCents": 6000, "currency": "GBP"}),
+            json!({"rateCents": 6000}),
+            json!({"rateCents": 6000, "currency": "EUR", "extra": 1}),
+            json!(6000),
+        ] {
+            assert!(
+                s.set_setting(&c, "defaultRate", bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

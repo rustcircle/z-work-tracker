@@ -165,7 +165,7 @@ test.describe('selecting Timeline entries', () => {
     expect(sent).toHaveLength(1);
     expect(sent[0]?.request.selection).toEqual([{ taskId: 't-logo', day: '2026-03-12' }]);
     expect(sent[0]?.request.analytics).toEqual([]);
-    expect(Object.keys(sent[0]?.request ?? {}).sort()).toEqual(['analytics', 'clientZone', 'dayZone', 'includeEarnings', 'myZone', 'segmentShifts', 'selection']);
+    expect(Object.keys(sent[0]?.request ?? {}).sort()).toEqual(['analytics', 'clientZone', 'dayZone', 'includeEarnings', 'myZone', 'period', 'segmentShifts', 'selection']);
     await expectClean(page, found);
   });
 
@@ -173,7 +173,7 @@ test.describe('selecting Timeline entries', () => {
     const found = await open(page, 'seed=demo');
     await page.getByRole('button', { name: 'Export', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: 'Export' });
-    await expect(dialog.getByRole('radio', { name: 'All in period' })).toBeChecked();
+    await expect(dialog.getByRole('radio', { name: 'Everything' })).toBeChecked();
     await dialog.getByRole('radio', { name: 'Selected (0)' }).click();
     await expect(dialog.getByTestId('selection-empty')).toBeVisible();
     await expect(dialog.getByRole('button', { name: 'Export Excel' })).toBeDisabled();

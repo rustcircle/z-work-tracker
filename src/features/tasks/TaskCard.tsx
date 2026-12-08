@@ -14,6 +14,7 @@ import { useCommands } from '../../components/useCommands';
 import { useEditStore } from './editStore';
 import { LiveTicker } from './LiveTicker';
 import { TaskDetailsButton } from './TaskDetails';
+import { DraftTimeButton } from './EarlierTime';
 import { TaskEditor } from './TaskEditor';
 import { RemotePause, TaskTags, TaskTimeParts } from './TaskCardExtras';
 import { STATE_LABEL, controlsFor, pauseReasonText, type Control } from './taskLogic';
@@ -133,6 +134,7 @@ function TaskCardImpl({ task, project, tasks, continuedBy, launch, loggedSecs }:
       <div className="task-tools">
         <IconButton label={`Edit ${task.name}`} icon={<IconEdit />} onClick={() => (editing ? store.close(task.id) : store.open(task.id))} aria-expanded={editing} />
         {task.state !== 'draft' && <TaskDetailsButton task={task} />}
+        {task.state === 'draft' && <DraftTimeButton task={task} />}
         {task.state === 'draft' && <IconButton label={`Delete draft ${task.name}`} icon={<IconTrash />} disabled={ro.readOnly} title={ro.readOnly ? (ro.why ?? undefined) : `Delete draft ${task.name}`} onClick={() => setConfirmDelete(true)} />}
         {detail && !editing && (
           <button type="button" className="link task-details" aria-expanded={open} onClick={() => setOpen((v) => !v)}>

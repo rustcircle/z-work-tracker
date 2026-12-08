@@ -39,8 +39,9 @@ describe('coordinate to zone', () => {
     // South Pacific, well away from every island: nothing within 3 degrees, so no zone is invented.
     expect(lookupZone(-45, -125)).toBeNull();
     expect(resolveZone(-45, -125, 3)).toBeNull();
-    // With the default radius the nearest named zone is found (the data places Easter Island 12 degrees out).
-    expect(resolveZone(-45, -125)).toEqual({ zone: 'Pacific/Easter', viaRing: true, ringDeg: 12 });
+    // With the default radius a named zone is found by the widening rings. With the data of tz-lookup 11.8 that is the
+    // Pitcairn Islands, 15 degrees out (11.7's data found Easter Island, 12 degrees out).
+    expect(resolveZone(-45, -125)).toEqual({ zone: 'Pacific/Pitcairn', viaRing: true, ringDeg: 15 });
   });
 
   it('never returns an Etc band or a zone the app cannot use', () => {

@@ -295,17 +295,17 @@ describe('exporting a selection', () => {
     expect(req?.selection?.map((e) => e.taskId)).toContain('t-logo');
     expect(req?.selection?.every((e) => /^\d{4}-\d{2}-\d{2}$/.test(e.day))).toBe(true);
     // Sent: ids and days only, never totals.
-    expect(Object.keys(req ?? {}).sort()).toEqual(['analytics', 'clientZone', 'dayZone', 'includeEarnings', 'myZone', 'segmentShifts', 'selection']);
+    expect(Object.keys(req ?? {}).sort()).toEqual(['analytics', 'clientZone', 'dayZone', 'includeEarnings', 'myZone', 'period', 'segmentShifts', 'selection']);
     expect(within(dialog).getByTestId('selection-after-export')).toBeInTheDocument();
     expect(bar()).not.toBeNull();
   });
 
-  it('All in period sends no selection and the analysis sheets, as before', async () => {
+  it('Everything sends no selection and the analysis sheets, as before', async () => {
     const user = await open();
     await selectTwo(user);
     await user.click(screen.getByRole('button', { name: /^Export \(2 selected\)$/ }));
     const dialog = await screen.findByRole('dialog', { name: 'Export' });
-    await user.click(within(dialog).getByRole('radio', { name: 'All in period' }));
+    await user.click(within(dialog).getByRole('radio', { name: 'Everything' }));
     await user.click(within(dialog).getByRole('button', { name: 'Export Excel' }));
     await within(dialog).findByTestId('export-result');
     expect(state.exports[0]?.request.selection).toBeNull();
@@ -334,7 +334,7 @@ describe('exporting a selection', () => {
     const user = await open();
     await user.click(screen.getByRole('button', { name: 'Export' }));
     const dialog = await screen.findByRole('dialog', { name: 'Export' });
-    expect(within(dialog).getByRole('radio', { name: 'All in period' })).toBeChecked();
+    expect(within(dialog).getByRole('radio', { name: 'Everything' })).toBeChecked();
     await user.click(within(dialog).getByRole('radio', { name: 'Selected (0)' }));
     expect(within(dialog).getByTestId('selection-empty')).toHaveTextContent(/Nothing is selected/);
     expect(within(dialog).getByRole('button', { name: 'Export Excel' })).toBeDisabled();

@@ -520,7 +520,79 @@ export function Tasks({ env }: { env: SecEnv }) {
       >
         <HBars rows={rows} ariaLabel="Top tasks by time" empty={EMPTY} />
       </Card>
+      <AllTasks env={env} />
     </Section>
+  );
+}
+
+/**
+ * Every task with time in the period, grouped under its project with the project's total, so all projects' tasks
+ * can be read at once rather than only the top ten. Projects come in the order of the Projects section, tasks by time.
+ */
+function AllTasks({ env }: { env: SecEnv }) {
+  const list = env.m.tasks.list;
+  const byProject = new Map<string, typeof list>();
+  for (const t of list) byProject.set(t.projectId, [...(byProject.get(t.projectId) ?? []), t]);
+  const order = [...env.order.filter((id) => byProject.has(id)), ...[...byProject.keys()].filter((id) => !env.order.includes(id))];
+  const sum = (xs: typeof list, k: 'exact' | 'billableSecs'): number => xs.reduce((a, x) => a + x[k], 0);
+  return (
+    <Card title="All tasks by project" wide note={list.length > 0 ? `${list.length} ${list.length === 1 ? 'task' : 'tasks'} with time in ${env.m.period.label}, in ${order.length} ${order.length === 1 ? 'project' : 'projects'}. Click a task for its time.` : undefined}>
+      {list.length === 0 ? (
+        <p className="muted">{EMPTY}</p>
+      ) : (
+        <div className="a-table-wrap a-all-tasks" tabIndex={0} role="region" aria-label="All tasks by project">
+          <table className="a-table tabular">
+            <thead>
+              <tr>
+                <th scope="col">Task</th>
+                <th scope="col">Exact</th>
+                <th scope="col">Billable</th>
+                <th scope="col">Days</th>
+                <th scope="col">State</th>
+              </tr>
+            </thead>
+            {order.map((pid) => {
+              const own = [...(byProject.get(pid) ?? [])].sort((a, b) => b.secs - a.secs || a.name.localeCompare(b.name));
+              return (
+                <tbody key={pid}>
+                  <tr className="a-all-project">
+                    <th scope="rowgroup">
+                      <span className="a-dot-sw" style={{ background: env.pcolor(pid) }} aria-hidden="true" /> {env.pname(pid)} <span className="muted">({own.length})</span>
+                    </th>
+                    <td>{fmtHM(sum(own, 'exact'))}</td>
+                    <td>{fmtHM(sum(own, 'billableSecs'))}</td>
+                    <td />
+                    <td />
+                  </tr>
+                  {own.map((t) => (
+                    <tr key={t.id}>
+                      <th scope="row" className="a-all-task">
+                        <button type="button" className="link" onClick={() => env.drill({ title: t.name, taskId: t.id })}>
+                          {t.name}
+                        </button>
+                      </th>
+                      <td>{fmtHM(t.exact)}</td>
+                      <td>{fmtHM(t.billableSecs)}</td>
+                      <td>{t.days}</td>
+                      <td>{t.state}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              );
+            })}
+            <tfoot>
+              <tr className="a-all-total">
+                <th scope="row">All projects</th>
+                <td>{fmtHM(sum(list, 'exact'))}</td>
+                <td>{fmtHM(sum(list, 'billableSecs'))}</td>
+                <td />
+                <td />
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      )}
+    </Card>
   );
 }
 

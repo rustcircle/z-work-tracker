@@ -717,10 +717,13 @@ fn make_durable(conn: &Connection) -> Result<(), Fault> {
 /// Whether a store opened now syncs every commit to disk: always, but in a test that said otherwise (`NoSyncStores`).
 fn synced() -> bool {
     #[cfg(test)]
-    if NO_SYNC_STORES.with(std::cell::Cell::get) {
-        return false;
+    {
+        !NO_SYNC_STORES.with(std::cell::Cell::get)
     }
-    true
+    #[cfg(not(test))]
+    {
+        true
+    }
 }
 
 fn quick_check(conn: &Connection) -> Result<(), Fault> {

@@ -70,3 +70,6 @@
 .pdf-fields { display: flex; flex-direction: column; gap: 12px; }
 .pdf-logo { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
 .pdf-note { margin: 0; padding: 8px 12px; border: 1px solid var(--border-strong); border-left: 4px solid var(--warning); border-radius: var(--radius-sm); background: var(--surface-alt); font-size: 13px; }
+.bl-presets { gap: 6px; }
+.bl-all-project { margin-top: 12px; }
+.bl-all-name { display: flex; align-items: center; gap: 6px; margin: 0 0 6px; font-size: 14px; }

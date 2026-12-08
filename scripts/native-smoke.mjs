@@ -246,6 +246,9 @@ run(async () => {
   const tag = await inv('save_tag', { input: { name: 'Painted', color: '#ABCDEF' } });
   r.tagColor = tag.snapshot.tags.find((x) => x.id === tag.id)?.color;
   try { await inv('save_tag', { input: { name: 'Bad', color: 'red' } }); r.badTag = 'accepted'; } catch (e) { r.badTag = e.code; }
+  // The app takes only folders chosen in its dialog, which the script stands in for.
+  await inv('smoke_pick_folder', { root: ${JSON.stringify(syncRoot)} });
+  await inv('smoke_pick_folder', { root: ${JSON.stringify(moveRoot)} });
   await inv('add_sync_target', { provider: 'custom', root: ${JSON.stringify(syncRoot)} });
   await inv('sync_now');
   s = await inv('get_snapshot');

@@ -56,6 +56,26 @@ const FOLDER_FAILING_WARNING_SECS: i64 = 30 * 60;
 /// Replicated settings that only choose what this device is looking at. A read-only device can still change them.
 const VIEW_SETTINGS: [&str; 2] = ["activeZone", "showBoth"];
 
+/// What a draft becomes once the time worked before it started is entered on it.
+#[derive(Clone, Copy, Debug, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum AfterDraftTime {
+    /// Its clock starts now, as with Start.
+    Start,
+    /// It waits, paused, with that time logged.
+    Pause,
+    /// It is done: stopped, with that time logged.
+    Finish,
+}
+
+/// More records, or more bytes as a device file, than another device takes from one file (`sync::read_target`).
+fn too_large_to_share(data: &Shared) -> bool {
+    crate::validate::too_many_records(data)
+        || serde_json::to_vec(data).map_or(true, |b| {
+            b.len() as u64 > crate::sync::MAX_REMOTE_FILE_BYTES
+        })
+}
+
 pub struct Service {
     pub(crate) paths: Paths,
     /// The database `file` was loaded from, and is saved to by every change.
@@ -66,9 +86,14 @@ pub struct Service {
     clock: Arc<dyn Clock>,
     notices: Vec<Notice>,
     next_notice: u64,
+    /// A merge was refused for growing past what other devices can read, and the user has been told, once a launch.
+    merge_refused_told: bool,
     pub(crate) pause_alerts: Vec<String>,
     targets: BTreeMap<String, TargetStatus>,
     detected: Vec<Detected>,
+    /// Folders chosen in the folder dialog this run. With the connected and the detected ones, the only folders the
+    /// commands that read or write a sync folder accept (`check_known_folder`).
+    picked_folders: BTreeSet<String>,
     system_zone: String,
     /// Bumped on every committed change, so the app knows when to schedule a sync, and when words are kept
     /// or a notice is dismissed, so that no older reply on its way to the page can undo that.
@@ -289,8 +314,10 @@ impl Service {
             notices: Vec::new(),
             pause_alerts: Vec::new(),
             next_notice: 1,
+            merge_refused_told: false,
             targets: BTreeMap::new(),
             detected: Vec::new(),
+            picked_folders: BTreeSet::new(),
             system_zone: "UTC".to_owned(),
             revision: 0,
             warm: false,
@@ -503,6 +530,33 @@ impl Service {
 
     pub fn set_detected(&mut self, detected: Vec<Detected>) {
         self.detected = detected;
+    }
+
+    /// A folder the user chose in the folder dialog: from now on the sync and version commands accept it.
+    pub fn note_picked_folder(&mut self, root: &str) {
+        self.picked_folders.insert(folder_key(root));
+    }
+
+    /// Only a folder the app itself offered: connected, detected, or picked in the dialog. The page can name any path,
+    /// and one it was made to name, such as a network share, would get the data written to it, or the Windows
+    /// credentials sent to it as it is opened. So a folder is checked before anything looks at it.
+    pub fn check_known_folder(&self, root: &str) -> Result<(), CoreError> {
+        let key = folder_key(root);
+        let known = self
+            .file
+            .prefs
+            .sync_targets
+            .iter()
+            .any(|t| folder_key(&t.root) == key)
+            || self.detected.iter().any(|d| folder_key(&d.root) == key)
+            || self.picked_folders.contains(&key);
+        if known {
+            Ok(())
+        } else {
+            Err(CoreError::Validation(
+                "choose that folder with Choose folder first".into(),
+            ))
+        }
     }
 
     /// Applies a change to a copy, saves it, and only then adopts it. If saving fails nothing changes. A change
@@ -859,6 +913,37 @@ impl Service {
 
     pub fn add_manual_entry(&mut self, input: &ManualEntryInput) -> Result<String, CoreError> {
         self.mutate(|f, c| f.data.add_manual_entry(c, input))
+    }
+
+    /// Time worked before a draft was started, entered on it, and what the draft becomes, in one step: a
+    /// refusal (an overlap, a cold launch's missing field) leaves the draft as it was. Starting goes by the
+    /// rules of `start_task`, cold launch included. Pausing or finishing starts no clock, so it asks only for
+    /// what a draft needs, pauses nothing else and leaves the launch as cold or warm as it was. Returns the
+    /// new segment's id, with what a start paused.
+    pub fn add_draft_time(
+        &mut self,
+        input: &ManualEntryInput,
+        then: AfterDraftTime,
+    ) -> Result<(String, Transition), CoreError> {
+        let id = input.task_id.as_str();
+        if then != AfterDraftTime::Start {
+            return self.mutate(|f, c| {
+                let seg = f.data.add_draft_time(c, input)?;
+                f.data
+                    .after_draft_time(c, id, then == AfterDraftTime::Finish)?;
+                Ok((seg, Transition::default()))
+            });
+        }
+        self.check_cold_fields(id)?;
+        self.settle_away()?;
+        let out = self.mutate(|f, c| {
+            let seg = f.data.add_draft_time(c, input)?;
+            let out = f.data.start(c, id)?;
+            Ok(Self::with_beat(f, c, (seg, out)))
+        })?;
+        self.warm = true;
+        self.last_worked = Some(id.to_owned());
+        Ok(out)
     }
     pub fn correct_segment(&mut self, input: &CorrectionInput) -> Result<(), CoreError> {
         self.mutate(|f, c| f.data.correct_segment(c, input))
@@ -2110,6 +2195,19 @@ impl Service {
             }
         }
         let data_changed = merged != self.file.data;
+        // What this device writes to the folder has to stay readable by the others: a file past their limits is skipped
+        // there, and its records refused. Data that would grow past them can only have been planted in the folder, as no
+        // device writes a file this large, so it is left out rather than kept for good, and the user is told once.
+        if data_changed && too_large_to_share(&merged) && !too_large_to_share(&self.file.data) {
+            if !self.merge_refused_told {
+                self.merge_refused_told = true;
+                self.notify(
+                    "warning",
+                    "A sync folder holds more data than any device writes, so it was not merged here. Your own data is unchanged. Check the folder's devices folder for files you don't recognise.".to_owned(),
+                );
+            }
+            return false;
+        }
         let devices_changed = known != self.file.remote_devices;
         if data_changed {
             // Seen now, whether or not the save below works, so what `reconcile` stamps in it beats what just arrived.
@@ -6376,6 +6474,7 @@ mod tests {
                 segment_shifts: BTreeMap::new(),
                 analytics: Vec::new(),
                 selection: None,
+                period: None,
             },
         )
         .unwrap()
@@ -6727,6 +6826,233 @@ mod tests {
         assert!(notices[0].message.contains("was deleted"), "{notices:?}");
         assert_eq!(owner.take_pause_alerts().len(), 1);
         assert!(owner.snapshot().tasks.is_empty());
+    }
+
+    fn before(
+        task: &str,
+        clock: &ManualClock,
+        from_secs_ago: i64,
+        to_secs_ago: i64,
+    ) -> ManualEntryInput {
+        ManualEntryInput {
+            task_id: task.to_owned(),
+            start: clock.now().later(-from_secs_ago),
+            end: clock.now().later(-to_secs_ago),
+            reason: "Worked before the task was added".into(),
+            subtask_id: None,
+            allow_overlap: false,
+        }
+    }
+
+    #[test]
+    fn a_draft_saved_with_earlier_time_is_paused_or_stopped_and_no_clock_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let (s, running_task) = running(dir.path(), &clock);
+        drop(s);
+        // A new launch: cold, with a task running before it was quit and paused at the quit.
+        let mut s = open(dir.path(), &clock);
+        let p = s.file().data.tasks[&running_task].project_id.clone();
+        clock.advance(4 * 3600);
+        let blank = TaskInput {
+            description: Value::Null,
+            tags: Vec::new(),
+            ..tinput("Call notes", &p)
+        };
+        let paused = s.create_task(&blank).unwrap();
+        let (seg, t) = s
+            .add_draft_time(&before(&paused, &clock, 3600, 1800), AfterDraftTime::Pause)
+            .unwrap();
+        assert!(t.auto_paused_task_id.is_none());
+        let task = &s.file().data.tasks[&paused];
+        assert_eq!(task.state, TaskState::Paused);
+        assert_eq!(task.pause_reason, Some(PauseReason::User));
+        let segs: Vec<_> = s
+            .file()
+            .data
+            .segments
+            .values()
+            .filter(|x| x.task_id == paused)
+            .collect();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].id, seg);
+        assert!(segs[0].manual);
+        assert_eq!(segs[0].end.unwrap().secs() - segs[0].start.secs(), 1800);
+        assert!(!s.is_warm(), "no clock started, so the launch stays cold");
+
+        let finished = s.create_task(&blank).unwrap();
+        s.add_draft_time(
+            &before(&finished, &clock, 7200, 5400),
+            AfterDraftTime::Finish,
+        )
+        .unwrap();
+        let task = &s.file().data.tasks[&finished];
+        assert_eq!(task.state, TaskState::Stopped);
+        assert_eq!(task.stopped_at, Some(clock.now()));
+        let view = s.snapshot();
+        let shown = view.tasks.iter().find(|x| x.id == finished).unwrap();
+        assert!(shown.unbilled_secs >= 1800, "the time counts: {shown:?}");
+
+        // Only a draft takes time this way.
+        assert!(matches!(
+            s.add_draft_time(&before(&paused, &clock, 600, 300), AfterDraftTime::Pause),
+            Err(CoreError::IllegalTransition { .. })
+        ));
+    }
+
+    #[test]
+    fn a_refused_draft_time_leaves_the_draft_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let mut s = open(dir.path(), &clock);
+        let p = s.create_project(&pinput("P")).unwrap();
+        clock.advance(3 * 3600);
+        let blank = TaskInput {
+            description: Value::Null,
+            tags: Vec::new(),
+            ..tinput("Draft", &p)
+        };
+        let t = s.create_task(&blank).unwrap();
+        let before_all = s.file().data.clone();
+        // A cold launch needs a description and a tag for a start, with or without earlier time.
+        assert!(matches!(
+            s.add_draft_time(&before(&t, &clock, 3600, 0), AfterDraftTime::Start),
+            Err(CoreError::Validation(_))
+        ));
+        // The end can't be in the future, and the end must follow the start.
+        assert!(
+            s.add_draft_time(&before(&t, &clock, 600, -60), AfterDraftTime::Pause)
+                .is_err()
+        );
+        assert!(
+            s.add_draft_time(&before(&t, &clock, 600, 900), AfterDraftTime::Pause)
+                .is_err()
+        );
+        assert_eq!(s.file().data, before_all, "nothing changed");
+        assert_eq!(s.file().data.tasks[&t].state, TaskState::Draft);
+
+        // Time that overlaps other time is refused, unless asked for.
+        let other = s.create_task(&tinput("Other", &p)).unwrap();
+        s.add_draft_time(&before(&other, &clock, 3600, 1800), AfterDraftTime::Finish)
+            .unwrap();
+        let held = s.file().data.clone();
+        assert!(matches!(
+            s.add_draft_time(&before(&t, &clock, 2700, 600), AfterDraftTime::Pause),
+            Err(CoreError::Overlap(_))
+        ));
+        assert_eq!(s.file().data, held);
+        s.add_draft_time(
+            &ManualEntryInput {
+                allow_overlap: true,
+                ..before(&t, &clock, 2700, 600)
+            },
+            AfterDraftTime::Pause,
+        )
+        .unwrap();
+        assert_eq!(s.file().data.tasks[&t].state, TaskState::Paused);
+
+        // An archived project's draft can't be given time, as it couldn't start.
+        let q = s.create_project(&pinput("Q")).unwrap();
+        let late = s.create_task(&tinput("Late", &q)).unwrap();
+        let done = s.create_task(&tinput("Done", &q)).unwrap();
+        s.add_draft_time(&before(&done, &clock, 300, 200), AfterDraftTime::Finish)
+            .unwrap();
+        s.set_project_archived(&q, true).unwrap();
+        assert!(matches!(
+            s.add_draft_time(&before(&late, &clock, 100, 50), AfterDraftTime::Pause),
+            Err(CoreError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn a_draft_started_with_earlier_time_runs_on_from_it_and_pauses_what_ran() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let (mut s, first) = running(dir.path(), &clock);
+        let p = s.file().data.tasks[&first].project_id.clone();
+        clock.advance(3600);
+        let t = s.create_task(&tinput("Second", &p)).unwrap();
+        // Earlier time that ends before the first task started.
+        let entry = ManualEntryInput {
+            task_id: t.clone(),
+            start: clock.now().later(-3 * 3600),
+            end: clock.now().later(-2 * 3600),
+            reason: String::new(),
+            subtask_id: None,
+            allow_overlap: false,
+        };
+        let (_, out) = s.add_draft_time(&entry, AfterDraftTime::Start).unwrap();
+        assert_eq!(out.auto_paused_task_id.as_deref(), Some(first.as_str()));
+        assert_eq!(s.file().data.tasks[&t].state, TaskState::Running);
+        let segs: Vec<_> = s
+            .file()
+            .data
+            .segments
+            .values()
+            .filter(|x| x.task_id == t)
+            .collect();
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs.iter().filter(|x| x.manual).count(), 1);
+        assert_eq!(segs.iter().filter(|x| x.end.is_none()).count(), 1);
+        assert_eq!(s.file().data.tasks[&first].state, TaskState::Paused);
+    }
+
+    #[test]
+    fn a_merge_that_would_outgrow_what_other_devices_read_is_left_out_and_said_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let (mut s, _) = running(dir.path(), &clock);
+        let before = s.file().data.clone();
+        // Each line passes the reader's checks; together they are more than any device file may be.
+        let mut incoming = before.clone();
+        let blob = "x".repeat(crate::validate::MAX_AUDIT_VALUE_BYTES - 64);
+        let lines = usize::try_from(crate::sync::MAX_REMOTE_FILE_BYTES).unwrap() / blob.len() + 2;
+        for i in 0..lines {
+            let id = format!("planted-{i}");
+            incoming.audit_log.insert(
+                id.clone(),
+                AuditEntry {
+                    id,
+                    at: clock.now(),
+                    by: "other".into(),
+                    entity: "x".into(),
+                    entity_id: "y".into(),
+                    action: "z".into(),
+                    reason: String::new(),
+                    before: Value::Null,
+                    after: serde_json::json!({ "blob": blob }),
+                },
+            );
+        }
+        assert!(crate::validate::check_shared(&incoming, clock.now()).is_ok());
+        assert!(!s.absorb_remote(&incoming, BTreeMap::new(), Vec::new()));
+        assert_eq!(s.file().data, before, "nothing of it was taken");
+        assert!(!s.absorb_remote(&incoming, BTreeMap::new(), Vec::new()));
+        let told: Vec<_> = s
+            .snapshot()
+            .notices
+            .into_iter()
+            .filter(|n| n.message.contains("more data than any device writes"))
+            .collect();
+        assert_eq!(told.len(), 1, "said once");
+        // What a device really writes still comes in.
+        let mut real = before.clone();
+        real.audit_log.insert(
+            "real".into(),
+            AuditEntry {
+                id: "real".into(),
+                at: clock.now(),
+                by: "other".into(),
+                entity: "task".into(),
+                entity_id: "t".into(),
+                action: "delete".into(),
+                reason: String::new(),
+                before: Value::Null,
+                after: Value::Null,
+            },
+        );
+        assert!(s.absorb_remote(&real, BTreeMap::new(), Vec::new()));
+        assert!(s.file().data.audit_log.contains_key("real"));
     }
 
     #[test]

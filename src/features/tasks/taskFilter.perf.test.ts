@@ -48,11 +48,11 @@ describe('task filter at 50k segments', () => {
 
     const firstWord = median(() => {
       const fresh = tasks.slice();
-      const only = matchingTaskIds(fresh, projectMap, { text: 'sketches 17', projectId: '', tagIds: [] });
+      const only = matchingTaskIds(fresh, projectMap, { text: 'sketches 17', projectIds: [], tagIds: [] });
       const days = visibleDays(closed, overlay, only);
       for (const d of days.slice(0, 14)) filteredDayData(closed, overlay, d, only);
     });
-    const only = matchingTaskIds(tasks, projectMap, { text: 'sketches 17', projectId: '', tagIds: [] });
+    const only = matchingTaskIds(tasks, projectMap, { text: 'sketches 17', projectIds: [], tagIds: [] });
     const repeat = median(() => {
       for (const d of visibleDays(closed, overlay, only).slice(0, 14)) filteredDayData(closed, overlay, d, only);
     });
@@ -65,9 +65,9 @@ describe('task filter at 50k segments', () => {
 
   it('a text filter reads each document once per task list, not once per keystroke', () => {
     const tasks = makeTasks();
-    const first = median(() => void matchingTaskIds(tasks.slice(), projectMap, { text: 'final artwork 399', projectId: '', tagIds: [] }), 5);
-    matchingTaskIds(tasks, projectMap, { text: 'x', projectId: '', tagIds: [] });
-    const again = median(() => void matchingTaskIds(tasks, projectMap, { text: 'final artwork 399', projectId: '', tagIds: [] }), 5);
+    const first = median(() => void matchingTaskIds(tasks.slice(), projectMap, { text: 'final artwork 399', projectIds: [], tagIds: [] }), 5);
+    matchingTaskIds(tasks, projectMap, { text: 'x', projectIds: [], tagIds: [] });
+    const again = median(() => void matchingTaskIds(tasks, projectMap, { text: 'final artwork 399', projectIds: [], tagIds: [] }), 5);
     report(`PERF filter text over 400 tasks: new list ${first.toFixed(2)} ms, same list ${again.toFixed(3)} ms`);
     expect(again * 3).toBeLessThan(first);
   });

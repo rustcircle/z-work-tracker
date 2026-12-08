@@ -14,6 +14,8 @@ import { IconPlay } from '../../components/icons';
 import { useCommands } from '../../components/useCommands';
 import { missingText, requiredToStart, validateTask, type TaskErrors } from './taskLogic';
 import { TagPicker } from './TagPicker';
+import { EarlierTimeFields, resolveEarlier, sendEarlier, useEarlierTime } from './EarlierTime';
+import { useToast } from '../../components/Toasts';
 import './tasksP2.css';
 
 /** Ids of the tags that still exist. */
@@ -26,8 +28,12 @@ const liveIds = (ids: readonly string[], tags: readonly Tag[]): string[] => tags
  * - cold resume (`continueFrom`): opens empty, and submitting creates a new task linked to the old one.
  */
 export function TaskForm({ continueFrom, onDone }: { continueFrom?: Task; onDone: () => void }) {
-  const { snapshot, zones } = useAppState();
+  const { snapshot, zones, adopt, showError } = useAppState();
   const { act, transition } = useCommands();
+  const toast = useToast();
+  // Time already worked, for a task added after the work or one that has time before its clock starts.
+  const earlier = useEarlierTime();
+  const withEarlier = earlier.on && !continueFrom;
   // Another computer holding the lease refuses a save, so the buttons that save say so. What is typed stays, for after a take over.
   const ro = useReadOnly();
   const readOnlyId = useId();
@@ -89,13 +95,20 @@ export function TaskForm({ continueFrom, onDone }: { continueFrom?: Task; onDone
     setTemplateNote(`Filled in from the template “${t.name}”. Task-list items start unticked.${projectNote}`);
   }
 
-  async function save(startAfter: boolean): Promise<void> {
+  /**
+   * Saves the form as a draft, or starts it, or (with time already worked) saves it paused or finished. The time and
+   * what the task becomes go in one step, so a refusal leaves only the draft, which Cancel takes away.
+   */
+  async function save(mode: 'draft' | 'start' | 'pause' | 'finish', allowOverlap = false): Promise<void> {
     if (ro.readOnly) return;
     setTouched(true);
+    const startAfter = mode === 'start';
     if (startAfter ? !errors.ok : !errors.draftOk) {
       focusFirstInvalid(errors);
       return;
     }
+    const span = withEarlier && mode !== 'draft' ? resolveEarlier(earlier, zones.active) : null;
+    if (withEarlier && mode !== 'draft' && span === null) return;
     setBusy(true);
     try {
       const input: TaskInput = { name: name.trim(), projectId, description, tags, ...(continueFrom ? { continuedFrom: continueFrom.id } : {}) };
@@ -114,7 +127,14 @@ export function TaskForm({ continueFrom, onDone }: { continueFrom?: Task; onDone
       });
       createdWithTags.current = tags.length > 0;
       if (!saved || id === null) return;
-      if (startAfter) {
+      if (span !== null && mode !== 'draft') {
+        const ok = await sendEarlier(earlier, id, span, mode, allowOverlap, {
+          adopt,
+          fail: showError,
+          paused: (other) => toast.push(`Paused "${other}" because you started "${input.name}". Only one task is timed at a time.`),
+        });
+        if (!ok) return;
+      } else if (startAfter) {
         const started = id;
         // A failed start keeps the form open, with its error, rather than leaving a stray draft.
         if (!(await transition(() => api.startTask(started), input.name))) return;
@@ -138,7 +158,7 @@ export function TaskForm({ continueFrom, onDone }: { continueFrom?: Task; onDone
 
   function onSubmit(e: FormEvent): void {
     e.preventDefault();
-    void save(continueFrom !== undefined);
+    void save(continueFrom !== undefined ? 'start' : withEarlier ? 'pause' : 'draft');
   }
 
   function startBlank(): void {
@@ -226,6 +246,7 @@ export function TaskForm({ continueFrom, onDone }: { continueFrom?: Task; onDone
       <div ref={tagsRef}>
         <TagPicker tags={snapshot.tags} value={tags} onChange={setTags} error={show ? errors.tags : null} hint={required.includes('tags') ? 'Tags are required for the first start after launch.' : 'Tags are optional.'} />
       </div>
+      {!continueFrom && <EarlierTimeFields e={earlier} busy={busy} onAnyway={(then) => void save(then, true)} />}
       {!errors.ok && (
         <p className="validation-note" id="start-needs">
           To start, enter {missingText(errors)}.
@@ -248,16 +269,27 @@ export function TaskForm({ continueFrom, onDone }: { continueFrom?: Task; onDone
           </>
         ) : (
           <>
-            <Button type="submit" disabled={busy || ro.readOnly} title={ro.why ?? undefined} aria-describedby={ro.readOnly ? readOnlyId : undefined}>
-              Save draft
-            </Button>
+            {withEarlier ? (
+              <>
+                <Button type="submit" disabled={busy || ro.readOnly} title={ro.why ?? 'Saves the task with that time, paused. The clock does not run.'} aria-describedby={ro.readOnly ? readOnlyId : undefined}>
+                  Save paused
+                </Button>
+                <Button disabled={busy || ro.readOnly} title={ro.why ?? 'Saves the task with that time, stopped as finished.'} aria-describedby={ro.readOnly ? readOnlyId : undefined} onClick={() => void save('finish')}>
+                  Save as finished
+                </Button>
+              </>
+            ) : (
+              <Button type="submit" disabled={busy || ro.readOnly} title={ro.why ?? undefined} aria-describedby={ro.readOnly ? readOnlyId : undefined}>
+                Save draft
+              </Button>
+            )}
             <TimerButton
               variant="primary"
               icon={<IconPlay />}
               disabled={!errors.ok || busy || ro.readOnly}
               title={ro.why ?? undefined}
               aria-describedby={ro.readOnly ? readOnlyId : !errors.ok ? 'start-needs' : undefined}
-              onClick={() => void save(true)}
+              onClick={() => void save('start')}
             >
               Start
             </TimerButton>

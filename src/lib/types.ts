@@ -336,6 +336,14 @@ export interface ManualEntryInput {
   allowOverlap?: boolean;
 }
 
+/** What a draft becomes once the time worked before it started is entered on it (`add_draft_time`). */
+export type AfterDraftTime = 'start' | 'pause' | 'finish';
+
+export interface DraftTimeResult extends TransitionResult {
+  /** The id of the segment entered. */
+  id: string;
+}
+
 export interface CorrectionInput {
   segmentId: string;
   start: string;
@@ -669,6 +677,14 @@ export interface Settings {
   idleMinutes?: number | null;
   longRunMinutes?: number | null;
   remindPastShift?: boolean;
+  /** The price a new project starts with, copied into the project's own prices (1.5). Null or missing: none. */
+  defaultRate?: DefaultRate | null;
+}
+
+export interface DefaultRate {
+  /** Whole cents per hour, 0 to 1,000,000. */
+  rateCents: number;
+  currency: Currency;
 }
 
 /** This computer's clock is behind the newest change it has seen (design D1 §6). */
@@ -859,6 +875,15 @@ export interface ExportRequest {
   analytics: AnalyticsSheet[];
   /** Only these task-days, or null for everything. The backend checks every id and leaves analytics out. */
   selection: SelectedEntry[] | null;
+  /** Only this period, and these projects when any are named. Ignored with a selection. The backend works out the analysis sheets itself. */
+  period?: ExportPeriod | null;
+}
+
+/** Days are `YYYY-MM-DD` in the request's day zone, both included. No project ids means every project. */
+export interface ExportPeriod {
+  from: string;
+  to: string;
+  projectIds: string[];
 }
 
 export interface TransitionResult {
