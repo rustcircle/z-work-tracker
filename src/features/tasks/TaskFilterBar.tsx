@@ -6,6 +6,7 @@ import { useAppState } from '../../app/store';
 import { Button } from '../../components/ui';
 import { IconClose } from '../../components/icons';
 import { plural } from '../../components/format';
+import { ProjectPicker } from '../../components/ProjectPicker';
 import { NO_TASK_FILTER, isTaskFilterActive, type TaskFilter } from './taskFilter';
 import './taskFilter.css';
 
@@ -24,9 +25,9 @@ export function TaskFilterProvider({ children }: { children: ReactNode }) {
   const [stored, setFilter] = useState<TaskFilter>(NO_TASK_FILTER);
   // A project or tag deleted while it was the filter is no filter any more: nothing could pass, and nothing on screen would say why.
   const filter = useMemo<TaskFilter>(() => {
-    const projectGone = stored.projectId !== '' && !snapshot.projects.some((p) => p.id === stored.projectId);
+    const projectIds = stored.projectIds.filter((id) => snapshot.projects.some((p) => p.id === id));
     const tagIds = stored.tagIds.filter((id) => snapshot.tags.some((t) => t.id === id && !t.deleted));
-    return !projectGone && tagIds.length === stored.tagIds.length ? stored : { ...stored, projectId: projectGone ? '' : stored.projectId, tagIds };
+    return projectIds.length === stored.projectIds.length && tagIds.length === stored.tagIds.length ? stored : { ...stored, projectIds, tagIds };
   }, [stored, snapshot.projects, snapshot.tags]);
   const value = useMemo<FilterApi>(() => ({ filter, setFilter, clear: () => setFilter(NO_TASK_FILTER) }), [filter]);
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
@@ -70,18 +71,10 @@ export function TaskFilterBar({ matches, total, compact = false, scope }: BarPro
 
   const extra = (
     <div className="tf-extra">
-      <label className="tf-field">
-        <span>Project</span>
-        <select className="input" value={filter.projectId} onChange={(e) => setFilter({ ...filter, projectId: e.target.value })} aria-label={`Filter ${scope} by project`}>
-          <option value="">All projects</option>
-          {projects.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.name}
-              {p.archived ? ' (archived)' : ''}
-            </option>
-          ))}
-        </select>
-      </label>
+      <div className="tf-field">
+        <span>Projects</span>
+        <ProjectPicker projects={projects} value={filter.projectIds} onChange={(projectIds) => setFilter({ ...filter, projectIds })} label={`Filter ${scope} by project`} />
+      </div>
       {liveTags.length > 0 && (
         <fieldset className="tf-tags">
           <legend>Tags (any of these)</legend>
@@ -97,7 +90,7 @@ export function TaskFilterBar({ matches, total, compact = false, scope }: BarPro
     </div>
   );
 
-  const extraActive = filter.projectId !== '' || filter.tagIds.length > 0;
+  const extraActive = filter.projectIds.length > 0 || filter.tagIds.length > 0;
   return (
     <div className={`tf${compact ? ' tf-compact' : ''}`} role="search" aria-label={`Filter ${scope}`} data-testid={`task-filter-${scope}`}>
       <div className="tf-row">

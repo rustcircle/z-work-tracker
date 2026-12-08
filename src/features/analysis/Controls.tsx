@@ -65,8 +65,16 @@ export function Controls(p: ControlsProps) {
     if (kind === 'custom') p.setRange({ kind, anchor: span.fromDay, from: span.fromDay, to: span.toDay });
     else p.setRange({ kind, anchor: kind === range.kind ? range.anchor : p.today >= span.fromDay && p.today <= span.toDay ? p.today : span.fromDay });
   };
-  const toggleProject = (id: string): void =>
-    p.setFilters({ ...filters, projectIds: filters.projectIds.includes(id) ? filters.projectIds.filter((x) => x !== id) : [...filters.projectIds, id] });
+  // A task chosen in a project that is no longer chosen goes with it, so the two filters never leave nothing to show.
+  const toggleProject = (id: string): void => {
+    const projectIds = filters.projectIds.includes(id) ? filters.projectIds.filter((x) => x !== id) : [...filters.projectIds, id];
+    const inScope = (taskId: string): boolean => projectIds.length === 0 || projectIds.includes(tasks.find((t) => t.id === taskId)?.projectId ?? '');
+    p.setFilters({ ...filters, projectIds, taskIds: filters.taskIds.filter(inScope) });
+  };
+  const toggleTask = (id: string): void => p.setFilters({ ...filters, taskIds: filters.taskIds.includes(id) ? filters.taskIds.filter((x) => x !== id) : [...filters.taskIds, id] });
+  // The task menu lists the tasks of the projects chosen, or of every project.
+  const taskProjects = filters.projectIds.length === 0 ? activeProjects : activeProjects.filter((x) => filters.projectIds.includes(x.id));
+  const taskSummary = filters.taskIds.length === 0 ? 'all' : filters.taskIds.length === 1 ? (tasks.find((t) => t.id === filters.taskIds[0])?.name ?? '1 selected') : `${filters.taskIds.length} selected`;
   const toggleTag = (id: string): void => p.setFilters({ ...filters, tagIds: filters.tagIds.includes(id) ? filters.tagIds.filter((x) => x !== id) : [...filters.tagIds, id] });
   return (
     <div className="a-controls" role="group" aria-label="Analysis controls">
@@ -127,6 +135,10 @@ export function Controls(p: ControlsProps) {
         <details className="a-menu">
           <summary>Projects: {filters.projectIds.length === 0 ? 'all' : `${filters.projectIds.length} selected`}</summary>
           <div className="a-menu-body">
+            <label className="a-check a-check-all">
+              <input type="checkbox" checked={filters.projectIds.length === 0} disabled={filters.projectIds.length === 0} onChange={() => p.setFilters({ ...filters, projectIds: [] })} />
+              <span>All projects</span>
+            </label>
             {activeProjects.map((x) => (
               <label key={x.id} className="a-check">
                 <input type="checkbox" checked={filters.projectIds.includes(x.id)} onChange={() => toggleProject(x.id)} />
@@ -137,23 +149,33 @@ export function Controls(p: ControlsProps) {
             {activeProjects.length === 0 ? <span className="muted">No projects yet</span> : null}
           </div>
         </details>
-        <label className="a-field a-inline">
-          <span>Task</span>
-          <select value={filters.taskIds[0] ?? ''} onChange={(e) => p.setFilters({ ...filters, taskIds: e.target.value ? [e.target.value] : [] })}>
-            <option value="">All tasks</option>
-            {activeProjects.map((pr) => (
-              <optgroup key={pr.id} label={pr.name}>
-                {tasks
-                  .filter((t) => t.projectId === pr.id)
-                  .map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.name}
-                    </option>
+        <details className="a-menu" data-testid="task-menu">
+          <summary>Tasks: {taskSummary}</summary>
+          <div className="a-menu-body" role="group" aria-label="Tasks">
+            <label className="a-check a-check-all">
+              <input type="checkbox" checked={filters.taskIds.length === 0} disabled={filters.taskIds.length === 0} onChange={() => p.setFilters({ ...filters, taskIds: [] })} />
+              <span>All tasks{filters.projectIds.length > 0 ? ' of the chosen projects' : ''}</span>
+            </label>
+            {taskProjects.map((pr) => {
+              const own = tasks.filter((t) => t.projectId === pr.id);
+              if (own.length === 0) return null;
+              return (
+                <fieldset key={pr.id} className="a-menu-group">
+                  <legend>
+                    <span className="a-dot-sw" style={{ background: pr.color }} aria-hidden="true" /> {pr.name}
+                  </legend>
+                  {own.map((t) => (
+                    <label key={t.id} className="a-check">
+                      <input type="checkbox" checked={filters.taskIds.includes(t.id)} onChange={() => toggleTask(t.id)} />
+                      <span>{t.name}</span>
+                    </label>
                   ))}
-              </optgroup>
-            ))}
-          </select>
-        </label>
+                </fieldset>
+              );
+            })}
+            {taskProjects.every((pr) => !tasks.some((t) => t.projectId === pr.id)) ? <span className="muted">No tasks with time yet</span> : null}
+          </div>
+        </details>
         <label className="a-field a-inline">
           <span>Band</span>
           <select value={filters.band === null ? '' : String(filters.band)} onChange={(e) => p.setFilters({ ...filters, band: e.target.value === '' ? null : (Number(e.target.value) as 0 | 1 | 2 | 3) })}>

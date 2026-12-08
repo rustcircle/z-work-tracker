@@ -87,6 +87,7 @@ describe('tag shortcut', () => {
     await user.click(await screen.findByRole('button', { name: 'Back to task' }));
     const task = await screen.findByRole('form', { name: 'New task' });
     expect(within(task).getByRole('textbox', { name: 'Task name' })).toHaveValue('Draft logo');
-    expect(within(task).queryAllByRole('checkbox')).toEqual([]);
+    // No tag is ticked or listed: the only checkbox is the one for time already worked.
+    expect(within(task).queryAllByRole('checkbox').filter((c) => !c.closest('[data-testid="earlier-time"]'))).toEqual([]);
   });
 });

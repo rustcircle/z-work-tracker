@@ -866,6 +866,7 @@ mod tests {
                 segment_shifts: BTreeMap::new(),
                 analytics: vec![],
                 selection: None,
+                period: None,
             },
         )
         .unwrap();

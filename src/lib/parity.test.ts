@@ -88,7 +88,7 @@ const COMMANDS: Record<string, 'blocked' | 'allowed'> = {
   // The timer.
   start_task: 'blocked', resume_task: 'blocked', pause_task: 'blocked', stop_task: 'blocked',
   // Logged time.
-  add_manual_entry: 'blocked', correct_segment: 'blocked', void_segment: 'blocked', restore_segment: 'blocked', settle_lost_segment: 'blocked',
+  add_manual_entry: 'blocked', add_draft_time: 'blocked', correct_segment: 'blocked', void_segment: 'blocked', restore_segment: 'blocked', settle_lost_segment: 'blocked',
   decide_gap: 'blocked', mark_billable_pause: 'blocked', unmark_billable_pause: 'blocked',
   // Rules, settings and catalogues that sync.
   save_shift: 'blocked', delete_shift: 'blocked', revert_shift_version: 'blocked', set_rate: 'blocked', delete_rate_version: 'blocked',

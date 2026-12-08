@@ -31,10 +31,11 @@ async function filterAnalysisToWebsite(user: User): Promise<void> {
   await user.click(screen.getByRole('checkbox', { name: 'Website' }));
 }
 
-async function exportExcel(user: User, s: MockState) {
+async function exportExcel(user: User, s: MockState, scope?: 'Everything' | 'A period') {
   const before = s.exports.length;
   await user.click(await screen.findByRole('button', { name: /^Export/ }));
   const dialog = await screen.findByRole('dialog', { name: 'Export' });
+  if (scope) await user.click(within(dialog).getByRole('radio', { name: scope }));
   const hint = within(dialog).getByText(/analysis sheets for the same zone/).textContent ?? '';
   await user.click(within(dialog).getByRole('button', { name: 'Export Excel' }));
   await within(dialog).findByTestId('export-result');
@@ -78,12 +79,32 @@ describe('R1: the filter of the Analysis tab in the Excel export', () => {
     const s = demoState();
     boot(s);
     await filterAnalysisToWebsite(user);
-    const { hint, sheets } = await exportExcel(user, s);
+    const { hint, sheets } = await exportExcel(user, s, 'Everything');
     expect(hint).toMatch(/filtered to project Website/);
     // The days are cut in the zone of the dialog, which can differ from the tab's: the period and filters are the tab's.
     expect(hint).toMatch(/use the period and filters of the Analysis tab/);
     expect(sheets.length).toBeGreaterThan(3);
     for (const sheet of sheets) expect(sheet.title, sheet.name).toMatch(/filtered to project Website$/);
+  });
+
+  it('with the Analysis tab open the export starts on its period and projects, and the backend works out the sheets', async () => {
+    const user = userEvent.setup();
+    const s = demoState();
+    boot(s);
+    await filterAnalysisToWebsite(user);
+    const view = publishedAnalysisView();
+    await user.click(await screen.findByRole('button', { name: /^Export/ }));
+    const dialog = await screen.findByRole('dialog', { name: 'Export' });
+    expect(within(dialog).getByRole('radio', { name: 'A period' })).toBeChecked();
+    expect(within(dialog).getByTestId('export-period-note').textContent).toMatch(/This is the period and projects of the Analysis tab\./);
+    await user.click(within(dialog).getByRole('button', { name: 'Export Excel' }));
+    await within(dialog).findByTestId('export-result');
+    const request = s.exports.at(-1)?.request;
+    expect(request?.analytics).toEqual([]);
+    expect(request?.period?.projectIds).toEqual(['p-web']);
+    expect(view?.range.kind).toBe('week');
+    expect(request?.period?.from).toBe('2026-03-09');
+    expect(request?.period?.to).toBe('2026-03-15');
   });
 
   it('after leaving the tab the file and the dialog cover all history again, as if it were never opened', async () => {
@@ -107,7 +128,9 @@ describe('R1: the filter of the Analysis tab in the Excel export', () => {
     const s = demoState();
     boot(s);
     await go(user, 'Analysis');
-    await user.selectOptions(await screen.findByRole('combobox', { name: 'Task' }), 't-home');
+    await user.click(await screen.findByText('Tasks: all'));
+    const home = screen.getByRole('group', { name: 'Tasks' });
+    await user.click(within(home).getByRole('checkbox', { name: 'Homepage layout' }));
     await go(user, 'Timeline');
     handle(s, 'delete_task', { id: 't-home' });
     await act(async () => {

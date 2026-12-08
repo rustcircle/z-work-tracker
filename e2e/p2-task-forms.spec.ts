@@ -45,7 +45,9 @@ test.describe('tags on the new-task form', () => {
     expect(await page.evaluate(() => window.__mock.warm)).toBe(false);
     await newTask(page);
     const f = form(page);
-    await expect(f.getByRole('checkbox')).toHaveCount(0);
+    // No tag checkboxes: the only one is for time already worked.
+    await expect(f.getByRole('checkbox')).toHaveCount(1);
+    await expect(f.getByRole('checkbox', { name: 'I already worked on this' })).toHaveCount(1);
     await expect(f.getByText(/No tags yet/)).toBeVisible();
     await expect(f.getByText('To start, enter a task name, a project and a description.')).toBeVisible();
     await f.getByRole('textbox', { name: 'Task name' }).fill('No tags exist');

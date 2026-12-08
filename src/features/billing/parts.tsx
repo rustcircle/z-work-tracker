@@ -9,7 +9,7 @@ import { ROUNDED_ROWS_NOTE, rowsDifferFromTotal } from '../../lib/billing';
 import { addDays, zoneLabel } from '../../lib/tz';
 import type { SummaryRow } from '../../lib/types';
 import { DayInput } from '../analysis/DayInput';
-import { defaultRange, labelOf, shiftRange, spanDays, withCustomEnd, MAX_CUSTOM_DAYS, type RangeKind, type RangeSpec } from '../analysis/range';
+import { addMonths, defaultRange, labelOf, shiftRange, spanDays, withCustomEnd, MAX_CUSTOM_DAYS, type RangeKind, type RangeSpec } from '../analysis/range';
 import { GUIDANCE, centsText, pauseNote, sumRows, type Cents } from './billingText';
 import './billing.css';
 
@@ -149,9 +149,54 @@ const PERIOD_KINDS: { kind: RangeKind; label: string }[] = [
 
 export const defaultPeriod = (today: string): RangeSpec => ({ kind: 'month', anchor: today });
 
+/** Every length a period can have, for the export, as on the Analysis tab. */
+export const ALL_PERIOD_KINDS: { kind: RangeKind; label: string }[] = [
+  { kind: 'day', label: 'Day' },
+  { kind: 'week', label: 'Week' },
+  { kind: 'month', label: 'Month' },
+  { kind: 'quarter', label: 'Quarter' },
+  { kind: 'year', label: 'Year' },
+  { kind: 'custom', label: 'Custom' },
+];
+
+/** Ready-made periods around today: one click picks the days, which the arrows and lengths can still change. */
+export function periodPresets(today: string): { label: string; range: RangeSpec }[] {
+  const custom = (from: string): RangeSpec => ({ kind: 'custom', anchor: from, from, to: today });
+  return [
+    { label: 'Today', range: { kind: 'day', anchor: today } },
+    { label: 'Yesterday', range: { kind: 'day', anchor: addDays(today, -1) } },
+    { label: 'This week', range: { kind: 'week', anchor: today } },
+    { label: 'Last week', range: { kind: 'week', anchor: addDays(today, -7) } },
+    { label: 'Last 7 days', range: custom(addDays(today, -6)) },
+    { label: 'This month', range: { kind: 'month', anchor: today } },
+    { label: 'Last month', range: { kind: 'month', anchor: addMonths(today, -1) } },
+    { label: 'Last 30 days', range: custom(addDays(today, -29)) },
+    { label: 'This quarter', range: { kind: 'quarter', anchor: today } },
+    { label: 'This year', range: { kind: 'year', anchor: today } },
+    { label: 'Last year', range: { kind: 'year', anchor: addMonths(today, -12) } },
+  ];
+}
+
 /** Week, month, quarter or custom days, with previous and next. The same ranges the Analysis tab uses. */
-export function PeriodPicker({ range, onChange, today, legend = 'Period' }: { range: RangeSpec; onChange: (r: RangeSpec) => void; today: string; legend?: string }) {
+export function PeriodPicker({
+  range,
+  onChange,
+  today,
+  legend = 'Period',
+  kinds = PERIOD_KINDS,
+  presets = false,
+}: {
+  range: RangeSpec;
+  onChange: (r: RangeSpec) => void;
+  today: string;
+  legend?: string;
+  /** The lengths offered; week, month, quarter and custom unless given. */
+  kinds?: { kind: RangeKind; label: string }[];
+  /** Also offer ready-made periods such as Last month and Last 7 days. */
+  presets?: boolean;
+}) {
   const span = spanDays(range);
+  const chosen = `${span.fromDay}|${span.toDay}`;
   const setKind = (kind: RangeKind): void => {
     if (kind === 'custom') onChange({ kind, anchor: span.fromDay, from: span.fromDay, to: span.toDay });
     else onChange({ kind, anchor: kind === range.kind ? range.anchor : today >= span.fromDay && today <= span.toDay ? today : span.fromDay });
@@ -160,7 +205,7 @@ export function PeriodPicker({ range, onChange, today, legend = 'Period' }: { ra
     <fieldset className="bl-period">
       <legend>{legend}</legend>
       <div className="bl-row">
-        <Segmented value={range.kind} options={PERIOD_KINDS.map((k) => ({ value: k.kind, label: k.label }))} onChange={setKind} label={`${legend} length`} />
+        <Segmented value={range.kind} options={kinds.map((k) => ({ value: k.kind, label: k.label }))} onChange={setKind} label={`${legend} length`} />
         <div className="bl-row">
           <Button small aria-label={`Previous ${legend.toLowerCase()}`} onClick={() => onChange(shiftRange(range, -1))}>
             ‹
@@ -176,6 +221,19 @@ export function PeriodPicker({ range, onChange, today, legend = 'Period' }: { ra
           </Button>
         </div>
       </div>
+      {presets && (
+        <div className="bl-row bl-presets" role="group" aria-label={`Ready-made ${legend.toLowerCase()}s`}>
+          {periodPresets(today).map((p) => {
+            const s = spanDays(p.range);
+            const on = `${s.fromDay}|${s.toDay}` === chosen;
+            return (
+              <Button key={p.label} small variant={on ? 'primary' : 'ghost'} aria-pressed={on} onClick={() => onChange(p.range)}>
+                {p.label}
+              </Button>
+            );
+          })}
+        </div>
+      )}
       {range.kind === 'custom' && (
         <div className="bl-row">
           <label className="bl-inline">

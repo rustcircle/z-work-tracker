@@ -71,3 +71,4 @@
 .sync-guide p { margin: 0 0 8px; }
 .sync-guide ol { margin: 0 0 12px; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; }
 .export-result { margin: 0; padding: 8px 12px; border-radius: var(--radius-sm); border: 1px solid var(--success); background: color-mix(in srgb, var(--success) 10%, var(--surface)); overflow-wrap: anywhere; }
+.checkbox-row { display: flex; align-items: flex-start; gap: 8px; cursor: pointer; }

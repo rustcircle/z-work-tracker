@@ -1314,13 +1314,13 @@ describe('what the server serves and takes', () => {
   });
 
   // Review finding R5.
-  it('with a gate, takes an upload only from an address that has fetched the path of the gate, and says why to the others', async () => {
+  it('with a gate, takes an upload only from the first address that fetched the path of the gate, and says why to the others', async () => {
     const seen: RequestEvent[] = [];
     const server = await serve({ peerGate: SCRIPT_PATH, observe: (event) => seen.push(event) });
     const before = await ask(server.port, { method: 'PUT', path: UPLOAD_PATHS.store, body: PRI.store });
     expect(before.status).toBe(403);
-    expect(before.body.toString()).toContain(`has fetched ${SCRIPT_PATH} from this server, and 127.0.0.1 has not`);
-    expect(seen.at(-1)?.detail).toContain('has not');
+    expect(before.body.toString()).toContain(`only from the PC that fetched ${SCRIPT_PATH} from this server, and none has yet`);
+    expect(seen.at(-1)?.detail).toContain('none has yet');
     // Asking for something else, or for a path that is not there, does not count.
     expect((await ask(server.port, { path: TOOL_PATHS.x64 })).status).toBe(200);
     expect((await ask(server.port, { path: '/d.ps1x' })).status).toBe(404);
@@ -1860,7 +1860,7 @@ describe('the script itself', () => {
       const { code, lines } = await realRun([], async (at) => {
         const stranger = await ask(at, { method: 'PUT', path: UPLOAD_PATHS.store, body: pris.store });
         expect(stranger.status).toBe(403);
-        expect(stranger.body.toString()).toContain('has fetched /d.ps1 from this server');
+        expect(stranger.body.toString()).toContain('only from the PC that fetched /d.ps1 from this server');
         await fetchScript(at);
         expect(await put(at, 'store', pris.store)).toBe(201);
         expect(await put(at, 'test', pris.test)).toBe(201);

@@ -87,7 +87,7 @@ const AnalysisView = memo(function AnalysisView({ snapshot, zones, live, clock, 
   // The name and description search becomes a set of task ids, so every figure, chart and exported sheet follows it.
   const projectMap = useMemo(() => new Map(snapshot.projects.map((p) => [p.id, p])), [snapshot.projects]);
   const query = filters.query?.trim() ?? '';
-  const searched = useMemo(() => (query === '' ? null : matchingTaskIds(snapshot.tasks, projectMap, { text: query, projectId: '', tagIds: [] })), [query, snapshot.tasks, projectMap]);
+  const searched = useMemo(() => (query === '' ? null : matchingTaskIds(snapshot.tasks, projectMap, { text: query, projectIds: [], tagIds: [] })), [query, snapshot.tasks, projectMap]);
   const effective = useMemo<Filters>(() => {
     if (searched === null) return filters;
     const taskIds = filters.taskIds.length > 0 ? filters.taskIds.filter((id) => searched.has(id)) : [...searched];

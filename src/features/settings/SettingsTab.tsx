@@ -5,6 +5,7 @@ import { Button, Card } from '../../components/ui';
 import { IconBack } from '../../components/icons';
 import { RerunSetup } from '../setup/RerunSetup';
 import { AuditSection } from './AuditSection';
+import { DefaultRateSection } from './DefaultRateSection';
 import { BackupsSection } from './BackupsSection';
 import { BillingPrefixSection } from './BillingPrefixSection';
 import { RemindersSection } from './RemindersSection';
@@ -21,6 +22,7 @@ import { ZonesSection } from './ZonesSection';
 const SECTIONS: { id: string; title: string; render: () => ReactNode }[] = [
   { id: 'appearance', title: 'Appearance', render: () => <ThemeSection /> },
   { id: 'zones', title: 'Time zones', render: () => <ZonesSection /> },
+  { id: 'default-rate', title: 'Default price per hour', render: () => <DefaultRateSection /> },
   { id: 'rounding', title: 'Rounding', render: () => <RoundingSection /> },
   { id: 'targets', title: 'Targets', render: () => <TargetsSection /> },
   { id: 'shifts', title: 'Shifts', render: () => <ShiftsSection /> },

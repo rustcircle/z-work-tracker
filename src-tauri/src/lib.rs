@@ -34,7 +34,7 @@ use z_work_core::machine::{
 use z_work_core::model::{AuditEntry, GapDecision, SyncProvider, SyncTarget, Theme};
 use z_work_core::pdf::{self, PdfRequest};
 use z_work_core::report::ExportRequest;
-use z_work_core::service::{PDF_LOGO_FILE, Service};
+use z_work_core::service::{AfterDraftTime, PDF_LOGO_FILE, Service};
 use z_work_core::summary::{self, SummaryPreview, SummaryRequest};
 use z_work_core::sync::{
     FolderPreview, MovePreview, MoveResult, RealIo, SyncSchedule, TARGET_TIMEOUT, bounded,
@@ -638,6 +638,11 @@ fn dismiss_notice(core: CoreState<'_>, id: String) -> CmdResult<Snapshot> {
     Ok(s.snapshot())
 }
 
+/// Refuses a folder the app didn't offer: see `Service::check_known_folder`.
+fn known_folder(core: &Core, root: &str) -> CmdResult<()> {
+    Ok(guard(&*core.svc()?).check_known_folder(root)?)
+}
+
 fn usable_folder(root: &str) -> Result<(), CoreError> {
     let path = Path::new(root);
     if path.is_absolute() && path.is_dir() {
@@ -654,6 +659,7 @@ fn add_sync_target(
     provider: SyncProvider,
     root: String,
 ) -> CmdResult<Snapshot> {
+    known_folder(&core, &root)?;
     usable_folder(&root)?;
     let snapshot = core
         .change(&app, |s| s.add_sync_target(SyncTarget { provider, root }))?
@@ -670,16 +676,23 @@ fn remove_sync_target(app: AppHandle, core: CoreState<'_>, root: String) -> CmdR
 }
 
 #[tauri::command(async)]
-fn pick_sync_folder(app: AppHandle) -> Option<String> {
-    app.dialog()
+fn pick_sync_folder(app: AppHandle, core: CoreState<'_>) -> Option<String> {
+    let picked = app
+        .dialog()
         .file()
         .blocking_pick_folder()
         .and_then(|p| p.into_path().ok())
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(|p| p.to_string_lossy().into_owned())?;
+    // Only a folder the user chose here (or one connected or detected) is accepted by the commands that use one.
+    if let Ok(svc) = core.svc() {
+        guard(&svc).note_picked_folder(&picked);
+    }
+    Some(picked)
 }
 
 #[tauri::command(async)]
 fn preview_sync_folder(core: CoreState<'_>, root: String) -> CmdResult<FolderPreview> {
+    known_folder(&core, &root)?;
     let (own, now, hung) = {
         let svc = core.svc()?;
         let s = guard(&svc);
@@ -705,6 +718,10 @@ fn preview_sync_move(
     from: Option<String>,
     to: String,
 ) -> CmdResult<MovePreview> {
+    known_folder(&core, &to)?;
+    if let Some(from) = &from {
+        known_folder(&core, from)?;
+    }
     let (own, now, data, hung) = {
         let svc = core.svc()?;
         let s = guard(&svc);
@@ -749,6 +766,10 @@ fn move_sync_target(
     provider: SyncProvider,
     replacing: bool,
 ) -> CmdResult<MoveResult> {
+    known_folder(&core, &to)?;
+    if let Some(from) = &from {
+        known_folder(&core, from)?;
+    }
     usable_folder(&to)?;
     let svc = core.svc()?;
     // A folder connected already under another spelling is refused before any lease is let go.
@@ -799,6 +820,32 @@ fn add_manual_entry(
 ) -> CmdResult<WithId> {
     let (id, snapshot) = core.change(&app, |s| s.add_manual_entry(&input))?;
     Ok(WithId { id, snapshot })
+}
+
+/// The time entered, and what starting paused meanwhile.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DraftTimeResult {
+    id: String,
+    auto_paused_task_id: Option<String>,
+    auto_paused_task_name: Option<String>,
+    snapshot: Snapshot,
+}
+
+#[tauri::command(async)]
+fn add_draft_time(
+    app: AppHandle,
+    core: CoreState<'_>,
+    input: ManualEntryInput,
+    then: AfterDraftTime,
+) -> CmdResult<DraftTimeResult> {
+    let ((id, t), snapshot) = core.change(&app, |s| s.add_draft_time(&input, then))?;
+    Ok(DraftTimeResult {
+        id,
+        auto_paused_task_id: t.auto_paused_task_id,
+        auto_paused_task_name: t.auto_paused_task_name,
+        snapshot,
+    })
 }
 
 #[tauri::command(async)]
@@ -1234,6 +1281,9 @@ fn settle_lost_segment(
 /// `extra_root` also looks in a folder that is no longer connected.
 #[tauri::command(async)]
 fn list_versions(core: CoreState<'_>, extra_root: Option<String>) -> CmdResult<VersionList> {
+    if let Some(root) = &extra_root {
+        known_folder(&core, root)?;
+    }
     Ok(versions::list(
         &*core.svc()?,
         &RealIo,
@@ -1244,6 +1294,7 @@ fn list_versions(core: CoreState<'_>, extra_root: Option<String>) -> CmdResult<V
 
 #[tauri::command(async)]
 fn read_version_changes(core: CoreState<'_>, root: String, name: String) -> CmdResult<String> {
+    known_folder(&core, &root)?;
     Ok(versions::read_changes_within(
         &*core.svc()?,
         &RealIo,
@@ -1270,6 +1321,7 @@ fn preview_restore_version(
     root: String,
     name: String,
 ) -> CmdResult<RestorePreview> {
+    known_folder(&core, &root)?;
     Ok(versions::preview_restore(
         &*core.svc()?,
         &RealIo,
@@ -1287,6 +1339,7 @@ fn restore_version(
     root: String,
     name: String,
 ) -> CmdResult<Snapshot> {
+    known_folder(&core, &root)?;
     let svc = core.svc()?;
     {
         let _cycle = guard(&core.cycle_lock);
@@ -1348,7 +1401,15 @@ fn save_via_dialog(
             .and_then(|p| p.into_path().ok())
     });
     let Some(path) = chosen else { return Ok(None) };
-    let tmp = path.with_extension("tmp-export");
+    // A name of its own for this write: `write_atomic` clears a file left at the temporary name first, and a fixed
+    // name next to the chosen one could be a file of the user's.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let name = path
+        .file_name()
+        .map_or_else(|| "export".into(), |n| n.to_string_lossy().into_owned());
+    let tmp = path.with_file_name(format!(".{name}.{}-{stamp}.zwt-tmp", std::process::id()));
     z_work_core::persist::write_atomic(&path, &tmp, bytes).map_err(CoreError::from)?;
     Ok(Some(path.to_string_lossy().into_owned()))
 }
@@ -1450,7 +1511,11 @@ fn open_startup_page() -> CmdResult<()> {
 /// Hands a URL or a Settings page to Windows, as a click on a link would.
 #[cfg(windows)]
 fn open_in_shell(target: &str) -> std::io::Result<()> {
-    let mut child = std::process::Command::new("explorer.exe")
+    // By its full path: a bare name is looked for in the app's own folder first, which in a per-user install the user
+    // (or anything running as the user) can write to.
+    let windows =
+        std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    let mut child = std::process::Command::new(windows.join("explorer.exe"))
         .arg(target)
         .spawn()?;
     // Explorer passes it on and ends; nothing here needs its answer.
@@ -1525,6 +1590,16 @@ mod smoke {
             .ok_or("no window")?
             .is_visible()
             .map_err(|e| e.to_string())
+    }
+
+    /// Stands in for choosing a folder in the dialog, which the script can't click.
+    #[tauri::command(async)]
+    pub fn smoke_pick_folder(app: AppHandle, root: String) {
+        if let Some(core) = app.try_state::<std::sync::Arc<super::Core>>()
+            && let Ok(svc) = core.service.as_ref()
+        {
+            super::guard(svc).note_picked_folder(&root);
+        }
     }
 
     #[tauri::command(async)]
@@ -2099,6 +2174,7 @@ pub fn run() {
         finish_setup,
         window_ready,
         add_manual_entry,
+        add_draft_time,
         correct_segment,
         void_segment,
         restore_segment,
@@ -2188,6 +2264,7 @@ pub fn run() {
         finish_setup,
         window_ready,
         add_manual_entry,
+        add_draft_time,
         correct_segment,
         void_segment,
         restore_segment,
@@ -2234,6 +2311,7 @@ pub fn run() {
         get_autostart_info,
         open_startup_settings,
         smoke::smoke_report,
+        smoke::smoke_pick_folder,
         smoke::smoke_close_window,
         smoke::smoke_window_visible,
         smoke::smoke_tray_toggle,

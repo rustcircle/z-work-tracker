@@ -548,8 +548,24 @@ describe('keyboard focus on a legend row', () => {
     sheet = document.createElement('style');
     sheet.textContent = STYLES;
     document.head.append(sheet);
+    // jsdom resolves var() in computed styles, so the tokens need values, as the app gives them at launch.
+    applyTheme('light');
   });
-  afterEach(() => sheet.remove());
+  afterEach(() => {
+    sheet.remove();
+    document.documentElement.removeAttribute('style');
+    delete document.documentElement.dataset.theme;
+  });
+
+  /** A colour token as the computed style writes it, such as `rgb(37, 99, 235)` for `--focus`. */
+  function resolved(token: string): string {
+    const probe = document.createElement('span');
+    probe.style.color = `var(${token})`;
+    document.body.append(probe);
+    const color = getComputedStyle(probe).color;
+    probe.remove();
+    return color;
+  }
 
   /** Renders the card, moves to a view with the arrow keys, and tabs from the switch to the first button of the legend. */
   async function tabToLegend(view: 'Projects' | 'Tasks'): Promise<HTMLElement> {
@@ -565,7 +581,7 @@ describe('keyboard focus on a legend row', () => {
     return button;
   }
 
-  /** The outline of a focused button: width and offset in pixels, and the colour as written (a token such as `var(--focus)`). */
+  /** The outline of a focused button: width and offset in pixels, and the colour as computed (such as `rgb(37, 99, 235)`). */
   function ringOf(button: HTMLElement): { width: number; offset: number; color: string } | null {
     const { outline, outlineOffset } = getComputedStyle(button);
     const m = /^(\d+(?:\.\d+)?)px solid (.+)$/.exec(outline);
@@ -598,7 +614,7 @@ describe('keyboard focus on a legend row', () => {
 
   it('draws the ring in the focus colour, 2px or wider, and every theme keeps that colour at 3:1 on the card and on the highlighted row', async () => {
     const ring = visibleRing(await tabToLegend('Projects'));
-    expect(ring?.color).toBe('var(--focus)');
+    expect(ring?.color).toBe(resolved('--focus'));
     expect(ring?.width).toBeGreaterThanOrEqual(2);
     const root = document.createElement('div');
     for (const theme of Object.keys(THEMES) as Theme[]) {
@@ -612,8 +628,9 @@ describe('keyboard focus on a legend row', () => {
   it('mutes the project after a task, and writes it in the full text colour on the highlighted row', async () => {
     await tabToLegend('Tasks');
     const [focused, other] = rowsOf('tasks').map((li) => li.querySelector('.a-share-project') as HTMLElement);
-    expect(getComputedStyle(other as HTMLElement).color).toBe('var(--text-muted)');
-    expect(getComputedStyle(focused as HTMLElement).color).toBe('var(--text)');
+    expect(resolved('--text-muted')).not.toBe(resolved('--text'));
+    expect(getComputedStyle(other as HTMLElement).color).toBe(resolved('--text-muted'));
+    expect(getComputedStyle(focused as HTMLElement).color).toBe(resolved('--text'));
     // Muted text is 4.5:1 on the card in every theme, but only 4.4:1 and 4.1:1 on the highlighted row in the two Solarized themes.
     for (const theme of Object.keys(THEMES) as Theme[]) {
       expect(contrast(THEMES[theme].textMuted, THEMES[theme].surface), `${theme}: muted on the card`).toBeGreaterThanOrEqual(4.5);

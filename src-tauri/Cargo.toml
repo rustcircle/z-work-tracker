@@ -4,9 +4,9 @@ members = [".", "crates/z-work-core", "crates/z-work-session"]
 
 [workspace.package]
 edition = "2024"
-# The Rust this is built and tested with: rust-toolchain.toml follows stable, which was 1.99.1 when this was set.
+# The Rust this is built and tested with: rust-toolchain.toml follows stable, which was 1.100.1 when this was set.
 # Tauri 2.12 alone needs 1.90.
-rust-version = "1.99"
+rust-version = "1.100"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -20,7 +20,7 @@ indexing_slicing = "warn"
 
 [package]
 name = "z-work-tracker"
-version = "1.4.0"
+version = "1.5.0"
 description = "Local-first labor hours tracker"
 license = "MIT"
 authors = ["Pedro Miguel Rodrigues Jorge <pmrj@rustcircle.com>"]
@@ -38,8 +38,8 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 z-work-core = { path = "crates/z-work-core" }
-# Same minor as @tauri-apps/api and @tauri-apps/cli in package.json (~2.12.x): the CLI warns when they differ.
-tauri = { version = "~2.12", features = ["tray-icon", "image-png"] }
+# Same minor as @tauri-apps/api and @tauri-apps/cli in package.json (~2.13.x): the CLI warns when they differ.
+tauri = { version = "~2.13", features = ["tray-icon", "image-png"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-autostart = "2"
@@ -53,7 +53,7 @@ z-work-session = { path = "crates/z-work-session" }
 iana-time-zone = "0.1"
 
 [target.'cfg(windows)'.dependencies]
-rfd = { version = "0.15", default-features = false, features = ["common-controls-v6"] }
+rfd = { version = "0.18", default-features = false, features = ["common-controls-v6"] }
 # Start with Windows in the Store build, through the manifest's StartupTask. Already locked, for the crate below.
 windows = { version = "0.62", features = ["ApplicationModel"] }
 # Toasts under the Store package's own AppUserModelID. Already built for the notification plugin, which passes the

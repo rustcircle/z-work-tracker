@@ -25,7 +25,11 @@ use crate::validate::{
 pub const APP_FOLDER: &str = "zWorkTracker";
 pub const DEVICES_FOLDER: &str = "devices";
 pub const MAX_REMOTE_FILE_BYTES: u64 = 64 * 1024 * 1024;
-pub const MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+/// All other devices' files of one folder together. Each is parsed whole and kept while the cycle runs, so this is what
+/// bounds a cycle's memory: a folder anyone can write to could otherwise fill it with large files every cycle. Every
+/// device file holds the whole shared history, a few MB for most people, so this is many devices' worth for an app used
+/// on one computer at a time; past it the rest are skipped for that cycle, with a warning that says why.
+pub const MAX_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_DEVICE_FILES: usize = 64;
 pub const TARGET_TIMEOUT: Duration = Duration::from_secs(30);
 const RETRY_BASE_MS: u64 = 100;
@@ -93,14 +97,47 @@ impl<T: SyncIo + ?Sized> SyncIo for Arc<T> {
     }
 }
 
+/// Whether a path inside the app's folder of a sync folder goes through a link (a symlink, or a junction on Windows) at
+/// or below that folder. The app follows none there: one planted by anyone who can write to the folder would send its
+/// writes, and the deletes that thin out versions, somewhere else. Above the app's folder links are the user's own
+/// business, as cloud folders often are one, so a path that isn't inside an app folder is never refused.
+pub(crate) fn through_link(path: &Path) -> bool {
+    let inside: Vec<&Path> = path.ancestors().collect();
+    let Some(top) = inside
+        .iter()
+        .position(|a| a.file_name().is_some_and(|n| n == APP_FOLDER))
+    else {
+        return false;
+    };
+    inside
+        .iter()
+        .take(top + 1)
+        .any(|a| std::fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink()))
+}
+
+fn refuse_links(path: &Path) -> io::Result<()> {
+    if through_link(path) {
+        Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "a folder or file inside the sync folder is a link, which the app does not follow",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 impl SyncIo for RealIo {
     fn is_dir(&self, path: &Path) -> bool {
-        path.is_dir()
+        path.is_dir() && !through_link(path)
     }
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
-        std::fs::create_dir_all(path)
+        refuse_links(path)?;
+        std::fs::create_dir_all(path)?;
+        // A link made between the check and the creation is caught here, before anything is written through it.
+        refuse_links(path)
     }
     fn list(&self, path: &Path) -> io::Result<Vec<String>> {
+        refuse_links(path)?;
         let mut names = Vec::new();
         for entry in std::fs::read_dir(path)? {
             names.push(entry?.file_name().to_string_lossy().into_owned());
@@ -108,9 +145,11 @@ impl SyncIo for RealIo {
         Ok(names)
     }
     fn file_size(&self, path: &Path) -> io::Result<u64> {
+        refuse_links(path)?;
         Ok(std::fs::metadata(path)?.len())
     }
     fn read(&self, path: &Path, max: u64) -> io::Result<Vec<u8>> {
+        refuse_links(path)?;
         let mut bytes = Vec::new();
         // One byte past the limit is enough to know the file is past it.
         std::fs::File::open(path)?
@@ -122,12 +161,16 @@ impl SyncIo for RealIo {
         Ok(bytes)
     }
     fn write_atomic(&self, dest: &Path, tmp: &Path, bytes: &[u8]) -> io::Result<()> {
+        // The file itself may be a link: `write_atomic` replaces it rather than writing through it. Its folders may not.
+        refuse_links(dest.parent().unwrap_or(dest))?;
         persist::write_atomic(dest, tmp, bytes)
     }
     fn sleep(&self, d: Duration) {
         std::thread::sleep(d);
     }
     fn remove_file(&self, path: &Path) -> io::Result<()> {
+        // Removing a link removes the link, never what it points at; its folders must be real ones.
+        refuse_links(path.parent().unwrap_or(path))?;
         std::fs::remove_file(path)
     }
 }
@@ -401,15 +444,23 @@ pub fn read_target(io_impl: &dyn SyncIo, root: &Path, own_id: &str, now: Ts) -> 
                 continue;
             }
         };
-        let over = size > MAX_REMOTE_FILE_BYTES
-            || (!is_own && total_bytes.saturating_add(size) > MAX_TOTAL_BYTES);
-        if !is_own && !over {
+        let too_large = size > MAX_REMOTE_FILE_BYTES;
+        let over_budget =
+            !too_large && !is_own && total_bytes.saturating_add(size) > MAX_TOTAL_BYTES;
+        if !is_own && !too_large && !over_budget {
             total_bytes += size;
         }
-        if over {
+        if too_large {
             out.own_unread |= is_own;
             out.warnings
                 .push(format!("Skipped {name}: the file is unreasonably large."));
+            continue;
+        }
+        if over_budget {
+            out.warnings.push(format!(
+                "Skipped {name} this time: the other devices' files in this folder hold more than {} MB together, more than one sync reads at once. It is read when the others are smaller.",
+                MAX_TOTAL_BYTES / (1024 * 1024)
+            ));
             continue;
         }
         // A failed read is not corruption: a cloud placeholder may simply not be available offline.
@@ -1138,6 +1189,46 @@ pub fn run_cycle_within<I: SyncIo + Clone + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn links_inside_the_app_folder_are_not_followed_and_links_above_it_are() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let real_root = dir.path().join("OneDrive-real");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(real_root.join(APP_FOLDER).join(DEVICES_FOLDER)).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        // The cloud folder itself is a link, as it often is: that is the user's own business.
+        let root = dir.path().join("OneDrive");
+        symlink(&real_root, &root).unwrap();
+        let io = RealIo;
+        let devices = devices_dir(&root);
+        assert!(io.is_dir(&devices));
+        io.write_atomic(&devices.join("a.json"), &devices.join("a.json.tmp"), b"{}")
+            .unwrap();
+        assert_eq!(io.read(&devices.join("a.json"), 10).unwrap(), b"{}");
+        // A link planted inside the app folder is refused, whatever is asked of it.
+        let versions = real_root.join(APP_FOLDER).join("versions");
+        symlink(&elsewhere, &versions).unwrap();
+        let month = root.join(APP_FOLDER).join("versions").join("2026-12");
+        assert!(!io.is_dir(&root.join(APP_FOLDER).join("versions")));
+        assert!(io.create_dir_all(&month).is_err());
+        assert!(
+            io.write_atomic(&month.join("v.json.gz"), &month.join("v.tmp"), b"x")
+                .is_err()
+        );
+        assert!(io.list(&root.join(APP_FOLDER).join("versions")).is_err());
+        assert!(
+            std::fs::read_dir(&elsewhere).unwrap().next().is_none(),
+            "nothing was written there"
+        );
+        // And a device file that is a link to a file elsewhere is not read.
+        std::fs::write(elsewhere.join("secret.txt"), b"secret").unwrap();
+        symlink(elsewhere.join("secret.txt"), devices.join("b.json")).unwrap();
+        assert!(io.read(&devices.join("b.json"), 100).is_err());
+        assert!(io.file_size(&devices.join("b.json")).is_err());
+    }
     use crate::machine::{ProjectInput, TaskInput};
     use crate::model::{SyncProvider, TaskState};
     use crate::time::{Clock, ManualClock};

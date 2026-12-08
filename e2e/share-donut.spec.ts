@@ -155,8 +155,14 @@ async function chooseProject(page: Page, name: string): Promise<void> {
   if (!(await menu.evaluate((d) => (d as HTMLDetailsElement).open))) await menu.locator('summary').click();
   await menu.getByRole('checkbox', { name, exact: true }).check();
 }
+/** Filters on that one task, in place of any chosen before. */
 async function chooseTask(page: Page, name: string): Promise<void> {
-  await controls(page).getByRole('combobox', { name: 'Task', exact: true }).selectOption({ label: name });
+  const menu = page.getByTestId('task-menu');
+  if (!(await menu.evaluate((d) => (d as HTMLDetailsElement).open))) await menu.locator('summary').click();
+  const all = menu.getByRole('checkbox', { name: /^All tasks/ });
+  if (!(await all.isChecked())) await all.check();
+  await menu.getByRole('checkbox', { name, exact: true }).check();
+  await menu.locator('summary').click();
 }
 async function clearFilters(page: Page): Promise<void> {
   await page.getByRole('button', { name: 'Clear filters' }).click();

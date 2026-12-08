@@ -134,7 +134,7 @@ Put the first four in the description or in the Additional information section. 
 | Website | The project page, if you want it public |
 | Support contact | pmrj@rustcircle.com |
 | Privacy policy URL | **You need to provide this:** a public page with the text below |
-| Screenshots | `~/msix-build/store-listing-screenshots-1.4.0/`: ten 1920x1080 PNGs of sample data, made by `ZWT_STORE_SHOTS=1 pnpm exec playwright test e2e/store-shots.spec.ts`. Retake them if the UI changes |
+| Screenshots | `~/msix-build/store-listing-screenshots-1.5.0/`: ten 1920x1080 PNGs of sample data, made by `ZWT_STORE_SHOTS=1 pnpm exec playwright test e2e/store-shots.spec.ts`. Retake them if the UI changes |
 | Notes for certification | See below |
 
 ## Privacy policy draft

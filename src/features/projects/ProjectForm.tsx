@@ -79,7 +79,8 @@ export function ProjectForm({ project, onDone, onDirtyChange }: { project?: Proj
     billingType: project?.billingType ?? 'hourly',
     fee: centsToInput(project?.fixedFeeCents ?? null),
     feeCurrency: project?.feeCurrency ?? snapshot.prefs.lastCurrency ?? 'EUR',
-    ...priceFieldsOf(current, snapshot.prefs.lastCurrency),
+    // A new project starts with the default price from Settings, if there is one; it is saved as this project's own price.
+    ...(project || !snapshot.settings.defaultRate ? priceFieldsOf(current, snapshot.prefs.lastCurrency) : { price: centsToInput(snapshot.settings.defaultRate.rateCents), currency: snapshot.settings.defaultRate.currency }),
     budget: project?.budgetHours != null ? String(project.budgetHours) : '',
     clientZone: project?.clientZone ?? null,
   }));
@@ -406,7 +407,7 @@ export function ProjectForm({ project, onDone, onDirtyChange }: { project?: Proj
             </p>
           )}
           <div className="row-fields">
-            <Field label="Price" error={touched ? priceError : null} hint={priceMasked ? HIDDEN_HINT : fixed ? undefined : 'Leave blank for no rate. A rate of 0 is allowed.'}>
+            <Field label="Price" error={touched ? priceError : null} hint={priceMasked ? HIDDEN_HINT : fixed ? undefined : !project && snapshot.settings.defaultRate ? 'Starts with the default price from Settings; change it for this project if you like. Leave blank for no rate.' : 'Leave blank for no rate. A rate of 0 is allowed.'}>
               {({ id, describedBy }) => (
                 <div className="inline-actions">
                   <input
