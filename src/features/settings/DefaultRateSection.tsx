@@ -10,7 +10,7 @@ import { useCommands } from '../../components/useCommands';
 import { api } from '../../lib/api';
 import { MASK, money } from '../../lib/billing';
 import type { Currency, Project, RateVersion, Snapshot } from '../../lib/types';
-import { centsToInput, parsePrice, rateAt } from '../projects/projectLogic';
+import { FROM_THE_START, centsToInput, parsePrice, rateAt } from '../projects/projectLogic';
 import { ReadOnlyNote } from './ReadOnlyNote';
 
 /** Billable hourly projects that are not archived and have no price now: what "give them the default" changes. */
@@ -56,7 +56,7 @@ export function DefaultRateSection() {
     let given = 0;
     for (const p of without) {
       const back = backdate && neverPriced(snapshot.rates, p.id);
-      const ok = await act(() => api.setRate({ projectId: p.id, rateCents: stored.rateCents, currency: stored.currency, effectiveFrom: back ? p.createdAt : null, confirmRetroactive: back }));
+      const ok = await act(() => api.setRate({ projectId: p.id, rateCents: stored.rateCents, currency: stored.currency, effectiveFrom: back ? FROM_THE_START : null, confirmRetroactive: back }));
       if (!ok) break;
       given += 1;
     }

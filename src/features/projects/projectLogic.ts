@@ -16,6 +16,16 @@ export function parsePrice(text: string): PriceResult {
   return { ok: true, cents };
 }
 
+/**
+ * Where a project's first price starts when it is to cover all the project's time: the earliest instant the core takes
+ * (`Ts::EARLIEST`, the lower bound of `check_chosen_date`), before which no time can be logged. A price that started at
+ * the moment the project was made left time already worked, entered later, without a price: 1.5 hours at 28 $/h earned $4.40.
+ */
+export const FROM_THE_START = '2000-01-01T00:00:00Z';
+
+/** True for a price version that starts at `FROM_THE_START`, which is shown as "the start", not as a day. */
+export const startsAtTheStart = (effectiveFrom: string): boolean => parseIso(effectiveFrom) <= parseIso(FROM_THE_START);
+
 export function centsToInput(cents: number | null): string {
   if (cents === null) return '';
   return cents % 100 === 0 ? String(cents / 100) : (cents / 100).toFixed(2);

@@ -26,7 +26,7 @@ import { RoundingFields, incrementLabel, METHOD_LABEL, type RoundingValue } from
 import { holderName } from '../../components/TakeOverDialog';
 import { Button, ConfirmDialog, Field } from '../../components/ui';
 import { useCommands } from '../../components/useCommands';
-import { parsePrice, validateProjectName } from '../projects/projectLogic';
+import { FROM_THE_START, parsePrice, validateProjectName } from '../projects/projectLogic';
 import { AutostartSection } from '../settings/OtherSections';
 import { PRESETS } from '../settings/shiftLogic';
 import { SyncChooser, folderLabel } from '../settings/SyncChooser';
@@ -225,7 +225,8 @@ export function SetupWizard({ onFinished, rerun = false }: Props) {
         const saved = await api.createProject(input);
         adopt(saved.snapshot);
         if (saved.replacedFrom) notices.report({ kind: 'project', itemId: saved.id, name: input.name, asked: saved.replacedFrom, got: saved.color });
-        if (priceResult.cents !== null) adopt(await api.setRate({ projectId: saved.id, rateCents: priceResult.cents, currency }));
+        // The first project's price covers all its time, also time already worked that is entered later.
+        if (priceResult.cents !== null) adopt(await api.setRate({ projectId: saved.id, rateCents: priceResult.cents, currency, effectiveFrom: FROM_THE_START, confirmRetroactive: true }));
         setMade((m) => ({ ...m, project: input.name }));
         return true;
       }

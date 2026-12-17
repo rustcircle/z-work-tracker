@@ -19,6 +19,7 @@ import { Button, ConfirmDialog, Field, Modal, Segmented } from '../../components
 import { useCommands } from '../../components/useCommands';
 import { ZonePickerDialog } from '../zones';
 import {
+  FROM_THE_START,
   NEEDS_TARGET_RATE_TEXT,
   centsToInput,
   chosenDayBounds,
@@ -31,6 +32,7 @@ import {
   rateHistory,
   rateText,
   savedButNot,
+  startsAtTheStart,
   validateProjectName,
 } from './projectLogic';
 
@@ -237,6 +239,11 @@ export function ProjectForm({ project, onDone, onDirtyChange }: { project?: Proj
         if (from === 'date') {
           body.effectiveFrom = toIso(rateFromSec);
           body.confirmRetroactive = confirmed;
+        } else if (!project) {
+          // A new project's price covers all its time, also time already worked that is entered later and starts before
+          // the project was made. The project is new, so no earnings it had change.
+          body.effectiveFrom = FROM_THE_START;
+          body.confirmRetroactive = true;
         }
         if (!(await saveStep(() => api.setRate(body), 'price'))) return;
       }
@@ -300,7 +307,7 @@ export function ProjectForm({ project, onDone, onDirtyChange }: { project?: Proj
           <ul>
             {history.map((r) => {
               // The day it starts in the zone on screen, as every other date here: its instant is that day's midnight there.
-              const day = dayOf(parseIso(r.effectiveFrom), zones.active);
+              const day = startsAtTheStart(r.effectiveFrom) ? 'the start' : dayOf(parseIso(r.effectiveFrom), zones.active);
               return (
                 <li key={r.id}>
                   <span className="tabular">{hide ? 'Rate hidden' : rateText(r)}</span> <span className="muted">from {day}</span>{' '}
@@ -452,7 +459,7 @@ export function ProjectForm({ project, onDone, onDirtyChange }: { project?: Proj
           {rateChanged && (
             <div className="row-fields">
               <label className="check">
-                <input type="radio" name="rate-from" checked={from === 'now'} onChange={() => setFrom('now')} /> Applies from now
+                <input type="radio" name="rate-from" checked={from === 'now'} onChange={() => setFrom('now')} /> {project ? 'Applies from now' : 'Applies to all its time'}
               </label>
               <label className="check">
                 <input type="radio" name="rate-from" checked={from === 'date'} onChange={() => setFrom('date')} /> Applies from a date
@@ -607,7 +614,7 @@ export function ProjectForm({ project, onDone, onDirtyChange }: { project?: Proj
  */
 function RemovePriceText({ version, later, zone, nowSec }: { version: RateVersion; later: RateVersion | null; zone: string; nowSec: number }) {
   const start = parseIso(version.effectiveFrom);
-  const day = dayLabel(dayOf(start, zone));
+  const day = startsAtTheStart(version.effectiveFrom) ? 'the start' : dayLabel(dayOf(start, zone));
   if (start > nowSec) return <p>The price from {day} has not started, so no earnings change.</p>;
   const until = later ? dayLabel(dayOf(parseIso(later.effectiveFrom), zone)) : null;
   return (
