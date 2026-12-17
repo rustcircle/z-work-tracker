@@ -162,7 +162,7 @@ On a second PC, where a detected folder already holds data, it offers to connect
 
 In **Projects**, create a project with a unique name and a colour. A free colour is suggested, and you can pick your own. A project with tasks can be archived but not deleted; one with no tasks can be deleted. Archived projects can be restored.
 
-**Price per hour** takes EUR (€) or USD ($). Blank means no rate, which differs from 0: a blank project shows "No rate set", while a 0 rate is a real 0. A new price applies from now, so past earnings don't change; the first price of a new project covers all its time, also time already worked that you enter later. To backdate one, choose a date and confirm it. A work segment that crosses a price change is split at that moment. Turning off **billable** means the project earns nothing.
+**Price per hour** takes EUR (€) or USD ($). Blank means no rate, which differs from 0: a blank project shows "No rate set", while a 0 rate is a real 0. A new price applies from now, so past earnings don't change; a project's first price also covers all its time before it, including time already worked that you enter later. To backdate one, choose a date and confirm it. A work segment that crosses a price change is split at that moment. Turning off **billable** means the project earns nothing.
 
 ### Tasks and subtasks
 

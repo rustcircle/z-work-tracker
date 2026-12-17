@@ -188,12 +188,20 @@ fn rates_for<'a>(shared: &'a Shared, project_id: &str) -> Vec<&'a RateVersion> {
     rates
 }
 
+/// Where the project's rate can change: the start of every live version but the earliest, whose price also covers
+/// the time before it (see `split_by_rate`).
+fn rate_changes(rates: &[&RateVersion]) -> impl Iterator<Item = Ts> {
+    let first = rates.first().map(|r| r.effective_from);
+    rates
+        .iter()
+        .map(|r| r.effective_from)
+        .filter(move |t| Some(*t) != first)
+}
+
 /// The first moment after `after` at which a new rate for this project takes effect.
 #[must_use]
 pub fn next_rate_change(shared: &Shared, project_id: &str, after: Ts) -> Option<Ts> {
-    rates_for(shared, project_id)
-        .iter()
-        .map(|r| r.effective_from)
+    rate_changes(&rates_for(shared, project_id))
         .filter(|t| *t > after)
         .min()
 }
@@ -207,20 +215,24 @@ pub struct RatePiece {
     pub currency: Option<String>,
 }
 
-/// Splits `[start, end)` at rate changes.
+/// Splits `[start, end)` at rate changes. The earliest live version also prices the time before it: a project's first
+/// price covers all its time, also time logged before the price was set (1.5 hours at 28 $/h earned $4.40 when a price
+/// set "from now" left earlier time already worked without one). Later versions start exactly where they say.
 #[must_use]
 pub fn split_by_rate(shared: &Shared, project_id: &str, start: Ts, end: Ts) -> Vec<RatePiece> {
     let rates = rates_for(shared, project_id);
-    let in_force = |t: Ts| rates.iter().rev().find(|r| r.effective_from <= t);
+    let first = rates.first().map_or(start, |r| r.effective_from);
+    let in_force = |t: Ts| {
+        rates
+            .iter()
+            .rev()
+            .find(|r| r.effective_from <= t.max(first))
+    };
     let mut out = Vec::new();
     let mut cur = start;
     loop {
         let version = in_force(cur);
-        let next = rates
-            .iter()
-            .map(|r| r.effective_from)
-            .filter(|t| *t > cur)
-            .min();
+        let next = rate_changes(&rates).filter(|t| *t > cur).min();
         let piece_end = next.map_or(end, |n| n.min(end));
         out.push(RatePiece {
             start: cur,
@@ -914,6 +926,41 @@ pub(crate) mod tests {
         assert_eq!(cents_from_numerator(r[0].numerators()["EUR"]), 3000 + 6000);
     }
 
+    /// An existing project whose first price starts after 1.5 hours of earlier logged time: that time is priced at it.
+    /// It showed 1:30 billable and $4.40 when the price was set 566 s before the end of the time.
+    #[test]
+    fn the_first_price_also_covers_time_logged_before_it() {
+        let (mut s, p, t) = fixture(None);
+        seg(
+            &mut s,
+            &t,
+            "a",
+            "2026-02-02T09:30:00Z",
+            "2026-02-02T11:00:00Z",
+        );
+        rate(&mut s, &p, Some(2800), "USD", "2026-02-02T10:50:34Z");
+        let r = rows(&s, "UTC");
+        assert_eq!(r[0].billable_secs, 5400);
+        assert_eq!(
+            r[0].buckets.len(),
+            1,
+            "no split where the first price starts"
+        );
+        assert_eq!(total_cents(&r).get("USD"), Some(&4200));
+        let start = Ts::parse("2026-02-02T09:30:00Z").unwrap();
+        let end = Ts::parse("2026-02-02T11:00:00Z").unwrap();
+        assert_eq!(split_by_rate(&s, &p, start, end).len(), 1);
+        assert_eq!(next_rate_change(&s, &p, start), None);
+        // A later price still starts exactly where it says, and the tray still wakes for it.
+        rate(&mut s, &p, Some(5600), "USD", "2026-02-02T10:55:00Z");
+        assert_eq!(
+            next_rate_change(&s, &p, start),
+            Ts::parse("2026-02-02T10:55:00Z")
+        );
+        // 5100 s at 2800 and 300 s at 5600: 3966.67 + 466.67 = 4433.33 cents.
+        assert_eq!(total_cents(&rows(&s, "UTC")).get("USD"), Some(&4433));
+    }
+
     #[test]
     fn rounding_difference_goes_to_the_last_rate_in_force() {
         let (mut s, p, t) = fixture(Some((15, RoundMethod::Up)));
@@ -979,7 +1026,7 @@ pub(crate) mod tests {
             "z",
             "2026-02-01T10:00:00Z",
             "2026-02-01T11:00:00Z",
-        ); // before any rate
+        ); // before the first rate, which also covers it
         rate(&mut s, &p, Some(0), "EUR", "2026-02-02T00:00:00Z");
         seg(
             &mut s,
@@ -1005,7 +1052,7 @@ pub(crate) mod tests {
             "2026-02-04T11:00:00Z",
         );
         let r = rows(&s, "UTC");
-        assert!(r[0].numerators().is_empty());
+        assert_eq!(r[0].numerators().get("EUR"), Some(&0));
         assert_eq!(r[1].numerators().get("EUR"), Some(&0));
         assert_eq!(r[2].numerators().get("USD"), Some(&(5000 * 3600)));
         assert!(!r[2].numerators().contains_key("EUR"));

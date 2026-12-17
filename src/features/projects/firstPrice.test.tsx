@@ -92,7 +92,7 @@ describe('the first price of a project covers time already worked before the pro
     expect(earned(s, p.id).cents).toEqual({ EUR: 6000 });
   });
 
-  it('"Also price the time already logged" prices time worked before the project was made, too', async () => {
+  it('the default price given to a project with no price covers time worked before the project was made, too', async () => {
     const user = userEvent.setup();
     const s = emptyState(NOW);
     s.settings.defaultRate = { rateCents: 2800, currency: 'USD' };
@@ -103,9 +103,46 @@ describe('the first price of a project covers time already worked before the pro
     boot(s);
     await user.click(await screen.findByRole('tab', { name: 'Settings' }));
     const section = within(await screen.findByTestId('default-rate'));
-    await user.click(section.getByRole('checkbox', { name: /Also price the time already logged/ }));
+    expect(section.queryByRole('checkbox')).toBeNull();
     await user.click(section.getByRole('button', { name: 'Give it the default price' }));
     await waitFor(() => expect(s.rates).toHaveLength(1));
+    expect(earned(s, p.id)).toEqual({ billableSecs: 5400, cents: { USD: 4200 } });
+  });
+});
+
+describe('an existing project whose first price starts after time already logged (made before 1.6.0)', () => {
+  it('prices the 1.5 h logged before its first price at that price: 4200 cents at 2800 c/h, not 440', () => {
+    const s = emptyState(NOW);
+    const p = handle(s, 'create_project', { input: { name: 'Client', color: '#2563eb', billable: true, budgetHours: null, clientZone: null, billingType: 'hourly' } }) as { id: string };
+    // The price as 1.6.0 saved it before this fix: from the moment it was set, 566 s before the time already worked ends.
+    s.rates.push({ id: 'old', projectId: p.id, effectiveFrom: toIso(s.now), rateCents: 2800, currency: 'USD', deleted: false, stamp: { at: NOW, by: 'x' } });
+    s.now += 566;
+    timeAlreadyWorked(s, p.id, 5400);
+    expect(earned(s, p.id)).toEqual({ billableSecs: 5400, cents: { USD: 4200 } });
+    // A later price starts where it says, after the logged time, so it changes nothing here.
+    s.rates.push({ id: 'later', projectId: p.id, effectiveFrom: toIso(s.now + 60), rateCents: 5600, currency: 'USD', deleted: false, stamp: { at: NOW, by: 'x' } });
+    expect(earned(s, p.id).cents).toEqual({ USD: 4200 });
+    // A removed first price is not used: the later one becomes the first and covers the time before it.
+    const first = s.rates.find((r) => r.id === 'old');
+    if (first) first.deleted = true;
+    expect(earned(s, p.id).cents).toEqual({ USD: 8400 });
+  });
+
+  it('"Applies from now" on a project that never had a price says it applies to all its time, and it does', async () => {
+    const user = userEvent.setup();
+    const s = emptyState(NOW);
+    const p = handle(s, 'create_project', { input: { name: 'Client', color: '#2563eb', billable: true, budgetHours: null, clientZone: null, billingType: 'hourly' } }) as { id: string };
+    timeAlreadyWorked(s, p.id, 5400);
+    boot(s);
+    await user.click(await screen.findByRole('tab', { name: 'Projects' }));
+    await user.click(await screen.findByRole('button', { name: 'Edit Client' }));
+    const form = await screen.findByRole('form', { name: 'Edit project Client' });
+    await user.type(within(form).getByRole('textbox', { name: 'Price' }), '28');
+    await user.selectOptions(within(form).getByRole('combobox', { name: 'Currency' }), 'USD');
+    expect(within(form).getByRole('radio', { name: 'Applies to all its time' })).toBeChecked();
+    await user.click(within(form).getByRole('button', { name: 'Save project' }));
+    await waitFor(() => expect(s.rates).toHaveLength(1));
+    expect(s.rates[0]?.effectiveFrom).toBe(NOW);
     expect(earned(s, p.id)).toEqual({ billableSecs: 5400, cents: { USD: 4200 } });
   });
 });

@@ -656,7 +656,8 @@ describe('removing a price version', () => {
     const { user, form } = await editProject(demoState(), 'Brand refresh');
     await user.click(removeButton(form, '2026-01-01'));
     const ask = await dialogOf();
-    expect(ask).toHaveTextContent('From Thu 1 Jan 2026 until Mon 9 Mar 2026');
+    // The earliest price also covers the time before it, so without it the next one covers all the time up to its own start.
+    expect(ask).toHaveTextContent('Until Mon 9 Mar 2026, earnings use the price from Mon 9 Mar 2026');
     expect(ask).toHaveTextContent('From Mon 9 Mar 2026 on they stay as they are');
     expect(ask).toHaveTextContent('Past earnings change');
     await user.click(within(ask).getByRole('button', { name: 'Cancel' }));

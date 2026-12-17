@@ -23,6 +23,7 @@ import {
   NEEDS_TARGET_RATE_TEXT,
   centsToInput,
   chosenDayBounds,
+  isEarliest,
   laterVersion,
   parseBudget,
   parseFee,
@@ -410,7 +411,7 @@ export function ProjectForm({ project, onDone, onDirtyChange }: { project?: Proj
           <legend>{fixed ? 'Price per hour, to measure the fee against' : 'Price per hour'}</legend>
           {fixed && (
             <p className="muted" data-testid="fixed-fee-yardstick">
-              A fixed fee still takes a price per hour, only as a yardstick: it values your time so the budget can show how much of the fee is used. It is not billed per hour. It uses the fee&apos;s currency, {feeCurrency}. To value time you have already logged, let the price apply from a date on or before it.
+              A fixed fee still takes a price per hour, only as a yardstick: it values your time so the budget can show how much of the fee is used. It is not billed per hour. It uses the fee&apos;s currency, {feeCurrency}. The first price also values the time already logged.
             </p>
           )}
           <div className="row-fields">
@@ -459,7 +460,7 @@ export function ProjectForm({ project, onDone, onDirtyChange }: { project?: Proj
           {rateChanged && (
             <div className="row-fields">
               <label className="check">
-                <input type="radio" name="rate-from" checked={from === 'now'} onChange={() => setFrom('now')} /> {project ? 'Applies from now' : 'Applies to all its time'}
+                <input type="radio" name="rate-from" checked={from === 'now'} onChange={() => setFrom('now')} /> {project && history.length > 0 ? 'Applies from now' : 'Applies to all its time'}
               </label>
               <label className="check">
                 <input type="radio" name="rate-from" checked={from === 'date'} onChange={() => setFrom('date')} /> Applies from a date
@@ -588,7 +589,7 @@ export function ProjectForm({ project, onDone, onDirtyChange }: { project?: Proj
           if (version) void removePrice(version);
         }}
       >
-        {removingPrice && <RemovePriceText version={removingPrice} later={laterVersion(history, removingPrice)} zone={zones.active} nowSec={nowSec} />}
+        {removingPrice && <RemovePriceText version={removingPrice} earliest={isEarliest(history, removingPrice)} later={laterVersion(history, removingPrice)} zone={zones.active} nowSec={nowSec} />}
       </ConfirmDialog>
       <ConfirmDialog
         open={removingRule !== null}
@@ -609,14 +610,29 @@ export function ProjectForm({ project, onDone, onDirtyChange }: { project?: Proj
 }
 
 /**
- * What removing a price version does. One that has started changes past earnings, up to the day the next version starts, if there
- * is one; one that has not started changes nothing yet.
+ * What removing a price version does. The earliest also prices all the time before it, so removing it changes everything up to
+ * the next version, which then covers that time, or leaves the project with no price. Any other one that has started changes past
+ * earnings up to the day the next version starts, if there is one; one that has not started changes nothing yet.
  */
-function RemovePriceText({ version, later, zone, nowSec }: { version: RateVersion; later: RateVersion | null; zone: string; nowSec: number }) {
+function RemovePriceText({ version, earliest, later, zone, nowSec }: { version: RateVersion; earliest: boolean; later: RateVersion | null; zone: string; nowSec: number }) {
   const start = parseIso(version.effectiveFrom);
   const day = startsAtTheStart(version.effectiveFrom) ? 'the start' : dayLabel(dayOf(start, zone));
-  if (start > nowSec) return <p>The price from {day} has not started, so no earnings change.</p>;
   const until = later ? dayLabel(dayOf(parseIso(later.effectiveFrom), zone)) : null;
+  if (earliest) {
+    return (
+      <>
+        {until ? (
+          <p>
+            Until {until}, earnings use the price from {until}, which then also covers the time before it. From {until} on they stay as they are.
+          </p>
+        ) : (
+          <p>The project has no other price, so none of its time earns money any more.</p>
+        )}
+        <p>Past earnings change, except what is on billing summaries, which keep their amounts.</p>
+      </>
+    );
+  }
+  if (start > nowSec) return <p>The price from {day} has not started, so no earnings change.</p>;
   return (
     <>
       {until ? (

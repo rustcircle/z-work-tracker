@@ -9,16 +9,14 @@ import { Button, Field } from '../../components/ui';
 import { useCommands } from '../../components/useCommands';
 import { api } from '../../lib/api';
 import { MASK, money } from '../../lib/billing';
-import type { Currency, Project, RateVersion, Snapshot } from '../../lib/types';
-import { FROM_THE_START, centsToInput, parsePrice, rateAt } from '../projects/projectLogic';
+import type { Currency, Project, Snapshot } from '../../lib/types';
+import { centsToInput, parsePrice, rateAt } from '../projects/projectLogic';
 import { ReadOnlyNote } from './ReadOnlyNote';
 
 /** Billable hourly projects that are not archived and have no price now: what "give them the default" changes. */
 export function projectsWithoutPrice(snapshot: Snapshot, nowSec: number): Project[] {
   return snapshot.projects.filter((p) => !p.archived && p.billable && p.billingType === 'hourly' && (rateAt(snapshot.rates, p.id, nowSec)?.rateCents ?? null) === null);
 }
-
-const neverPriced = (rates: readonly RateVersion[], projectId: string): boolean => !rates.some((r) => r.projectId === projectId && !r.deleted);
 
 export function DefaultRateSection() {
   const { snapshot, nowSec } = useApp();
@@ -29,7 +27,6 @@ export function DefaultRateSection() {
   // What is typed, or null while the fields show the stored default, which can change from another computer.
   const [priceDraft, setPrice] = useState<string | null>(null);
   const [currencyDraft, setCurrency] = useState<Currency | null>(null);
-  const [backdate, setBackdate] = useState(false);
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState<string | null>(null);
   const price = priceDraft ?? centsToInput(stored?.rateCents ?? null);
@@ -55,8 +52,8 @@ export function DefaultRateSection() {
     setDone(null);
     let given = 0;
     for (const p of without) {
-      const back = backdate && neverPriced(snapshot.rates, p.id);
-      const ok = await act(() => api.setRate({ projectId: p.id, rateCents: stored.rateCents, currency: stored.currency, effectiveFrom: back ? FROM_THE_START : null, confirmRetroactive: back }));
+      // From now on. On a project that never had a price it is the first one, which also covers the time already logged.
+      const ok = await act(() => api.setRate({ projectId: p.id, rateCents: stored.rateCents, currency: stored.currency }));
       if (!ok) break;
       given += 1;
     }
@@ -102,16 +99,12 @@ export function DefaultRateSection() {
           <p>
             {without.length === 1 ? 'One billable project has' : `${without.length} billable projects have`} no price: {without.map((p) => p.name).join(', ')}.
           </p>
-          <label className="checkbox-row">
-            <input type="checkbox" checked={backdate} onChange={(e) => setBackdate(e.target.checked)} disabled={readOnly} />
-            <span>Also price the time already logged on projects that never had a price. This changes their past earnings, but not time already on a billing summary.</span>
-          </label>
           <div className="form-actions">
             <Button disabled={busy || readOnly} onClick={() => void apply()}>
               {busy ? 'Applying…' : `Give ${without.length === 1 ? 'it' : 'them'} the default price`}
             </Button>
           </div>
-          <p className="field-hint">Otherwise the price applies from now on. Each project gets it as its own price, which you can change in Projects.</p>
+          <p className="field-hint">The price applies from now on. On a project that never had a price it is its first price, which also covers the time already logged, except time already on a billing summary. Each project gets it as its own price, which you can change in Projects.</p>
         </div>
       )}
       {stored && without.length === 0 && snapshot.projects.length > 0 && <p className="field-hint">Every billable hourly project has a price.</p>}

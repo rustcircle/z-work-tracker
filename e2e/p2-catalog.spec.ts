@@ -401,7 +401,7 @@ test.describe('budget alerts on the project', () => {
     const form = page.getByRole('form', { name: 'Edit project Print run (fixed fee)' });
     await expect(form.getByTestId('needs-target-rate')).toBeVisible();
     await form.getByRole('textbox', { name: 'Price' }).fill('50');
-    // A price that starts today values no earlier time; one that applies from the start of the year does.
+    // The project's first price values the time before it too; here it applies from the start of the year.
     await form.getByRole('radio', { name: 'Applies from a date' }).check();
     await form.getByLabel('From date').fill('2026-01-01');
     await form.getByRole('button', { name: 'Save project' }).click();

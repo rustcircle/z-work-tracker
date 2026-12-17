@@ -57,6 +57,12 @@ export function laterVersion(history: readonly RateVersion[], version: RateVersi
   return history.filter((r) => parseIso(r.effectiveFrom) > at).at(-1) ?? null;
 }
 
+/** Whether `version` is the project's earliest live price, which also prices all the time before it (billing.rs `split_by_rate`). `history` is `rateHistory`. */
+export function isEarliest(history: readonly RateVersion[], version: RateVersion): boolean {
+  const at = parseIso(version.effectiveFrom);
+  return !history.some((r) => r.id !== version.id && parseIso(r.effectiveFrom) < at);
+}
+
 /** The version in force at `sec`, or null when none has started. */
 export function rateAt(rates: readonly RateVersion[], projectId: string, sec: number): RateVersion | null {
   return rateHistory(rates, projectId).find((r) => parseIso(r.effectiveFrom) <= sec) ?? null;

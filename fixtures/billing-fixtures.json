@@ -48,7 +48,7 @@
     },
     {
       "name": "zero and blank rates and two currencies stay apart",
-      "note": "Before any rate: no amount. Zero rate: 0 EUR. 5000 USD. Blank again: no amount.",
+      "note": "Before the first rate: priced at it, 0 EUR (a first price covers all earlier time). Zero rate: 0 EUR. 5000 USD. Blank again: no amount.",
       "zone": "UTC",
       "rounding": [{ "from": "2000-01-01", "minutes": 0, "method": "nearest" }],
       "rates": [
@@ -61,11 +61,27 @@
         ["2026-02-03T10:00:00Z", "2026-02-03T11:00:00Z"], ["2026-02-04T10:00:00Z", "2026-02-04T11:00:00Z"]
       ],
       "rows": [
-        { "day": "2026-02-01", "exact": 3600, "billable": 3600, "amounts": {}, "exactAmounts": {} },
+        { "day": "2026-02-01", "exact": 3600, "billable": 3600, "amounts": { "EUR": 0 }, "exactAmounts": { "EUR": 0 } },
         { "day": "2026-02-02", "exact": 3600, "billable": 3600, "amounts": { "EUR": 0 }, "exactAmounts": { "EUR": 0 } },
         { "day": "2026-02-03", "exact": 3600, "billable": 3600, "amounts": { "USD": 5000 }, "exactAmounts": { "USD": 5000 } },
         { "day": "2026-02-04", "exact": 3600, "billable": 3600, "amounts": {}, "exactAmounts": {} }
       ]
+    },
+    {
+      "name": "the first price also covers time logged before it, later prices start where they say",
+      "note": "1.5 h from 09:30 to 11:00, first price 2800 c/h from 11:00 the same day: 5400 s x 2800 / 3600 = 4200 c, not 0. Next day a second price of 5600 c/h from 00:00: 1 h = 5600 c. Total 9800 c.",
+      "zone": "UTC",
+      "rounding": [],
+      "rates": [
+        { "from": "2026-02-02T11:00:00Z", "cents": 2800, "currency": "USD" },
+        { "from": "2026-02-03T00:00:00Z", "cents": 5600, "currency": "USD" }
+      ],
+      "segments": [["2026-02-02T09:30:00Z", "2026-02-02T11:00:00Z"], ["2026-02-03T10:00:00Z", "2026-02-03T11:00:00Z"]],
+      "rows": [
+        { "day": "2026-02-02", "exact": 5400, "billable": 5400, "amounts": { "USD": 4200 }, "exactAmounts": { "USD": 4200 } },
+        { "day": "2026-02-03", "exact": 3600, "billable": 3600, "amounts": { "USD": 5600 }, "exactAmounts": { "USD": 5600 } }
+      ],
+      "totals": { "USD": 9800 }
     },
     {
       "name": "half cent rounds up at the total",
