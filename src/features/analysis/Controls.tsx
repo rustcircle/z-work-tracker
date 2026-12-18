@@ -10,7 +10,8 @@ import { DayInput } from './DayInput';
 import { MAX_CUSTOM_DAYS, defaultRange, shiftRange, spanDays, withCustomEnd, type RangeKind, type RangeSpec } from './range';
 import { NO_TAG, TAG_FILTER_KEEPS, TAG_FILTER_KEEPS_BY_SUBTASK, anySubtaskTags, tagFilterHint } from './tagFilter';
 import { groupVersions } from '../../lib/shifts';
-import type { Snapshot } from '../../lib/types';
+import type { Project, Snapshot, Task } from '../../lib/types';
+import { inActivityOrder } from '../tasks/taskOrder';
 
 const KINDS: { kind: RangeKind; label: string }[] = [
   { kind: 'day', label: 'Day' },
@@ -43,7 +44,8 @@ export function Controls(p: ControlsProps) {
   const { range, filters } = p;
   const span = spanDays(range);
   const activeProjects = useMemo(() => p.snapshot.projects.filter((x) => !x.archived || filters.projectIds.includes(x.id)), [p.snapshot.projects, filters.projectIds]);
-  const tasks = useMemo(() => p.snapshot.tasks.filter((t) => t.state !== 'draft'), [p.snapshot.tasks]);
+  // In the order of the task list: the running task first, then the task most recently active.
+  const tasks = useMemo(() => inActivityOrder(p.snapshot.tasks.filter((t) => t.state !== 'draft')), [p.snapshot.tasks]);
   const shifts = useMemo(() => [...groupVersions(p.snapshot.shifts)].map(([id, v]) => ({ id, name: [...v].sort((a, b) => (a.effectiveFrom < b.effectiveFrom ? 1 : -1))[0]?.name ?? id })), [p.snapshot.shifts]);
   const liveTags = useMemo(() => p.snapshot.tags.filter((t) => !t.deleted), [p.snapshot.tags]);
   const subtaskTags = useMemo(() => anySubtaskTags(p.snapshot.tasks), [p.snapshot.tasks]);
@@ -72,8 +74,21 @@ export function Controls(p: ControlsProps) {
     p.setFilters({ ...filters, projectIds, taskIds: filters.taskIds.filter(inScope) });
   };
   const toggleTask = (id: string): void => p.setFilters({ ...filters, taskIds: filters.taskIds.includes(id) ? filters.taskIds.filter((x) => x !== id) : [...filters.taskIds, id] });
-  // The task menu lists the tasks of the projects chosen, or of every project.
-  const taskProjects = filters.projectIds.length === 0 ? activeProjects : activeProjects.filter((x) => filters.projectIds.includes(x.id));
+  // The task menu lists the tasks of the projects chosen, or of every project, each project's tasks together and in the order of `tasks`. The project
+  // of the task at the top comes first, so the task most recently active is the first one in the menu.
+  const taskGroups = useMemo(() => {
+    const chosen = filters.projectIds.length === 0 ? activeProjects : activeProjects.filter((x) => filters.projectIds.includes(x.id));
+    const projects = new Map(chosen.map((x) => [x.id, x]));
+    const groups = new Map<string, { project: Project; tasks: Task[] }>();
+    for (const t of tasks) {
+      const project = projects.get(t.projectId);
+      if (!project) continue;
+      const group = groups.get(project.id);
+      if (group) group.tasks.push(t);
+      else groups.set(project.id, { project, tasks: [t] });
+    }
+    return [...groups.values()];
+  }, [tasks, activeProjects, filters.projectIds]);
   const taskSummary = filters.taskIds.length === 0 ? 'all' : filters.taskIds.length === 1 ? (tasks.find((t) => t.id === filters.taskIds[0])?.name ?? '1 selected') : `${filters.taskIds.length} selected`;
   const toggleTag = (id: string): void => p.setFilters({ ...filters, tagIds: filters.tagIds.includes(id) ? filters.tagIds.filter((x) => x !== id) : [...filters.tagIds, id] });
   return (
@@ -156,24 +171,20 @@ export function Controls(p: ControlsProps) {
               <input type="checkbox" checked={filters.taskIds.length === 0} disabled={filters.taskIds.length === 0} onChange={() => p.setFilters({ ...filters, taskIds: [] })} />
               <span>All tasks{filters.projectIds.length > 0 ? ' of the chosen projects' : ''}</span>
             </label>
-            {taskProjects.map((pr) => {
-              const own = tasks.filter((t) => t.projectId === pr.id);
-              if (own.length === 0) return null;
-              return (
-                <fieldset key={pr.id} className="a-menu-group">
-                  <legend>
-                    <span className="a-dot-sw" style={{ background: pr.color }} aria-hidden="true" /> {pr.name}
-                  </legend>
-                  {own.map((t) => (
-                    <label key={t.id} className="a-check">
-                      <input type="checkbox" checked={filters.taskIds.includes(t.id)} onChange={() => toggleTask(t.id)} />
-                      <span>{t.name}</span>
-                    </label>
-                  ))}
-                </fieldset>
-              );
-            })}
-            {taskProjects.every((pr) => !tasks.some((t) => t.projectId === pr.id)) ? <span className="muted">No tasks with time yet</span> : null}
+            {taskGroups.map(({ project: pr, tasks: own }) => (
+              <fieldset key={pr.id} className="a-menu-group">
+                <legend>
+                  <span className="a-dot-sw" style={{ background: pr.color }} aria-hidden="true" /> {pr.name}
+                </legend>
+                {own.map((t) => (
+                  <label key={t.id} className="a-check">
+                    <input type="checkbox" checked={filters.taskIds.includes(t.id)} onChange={() => toggleTask(t.id)} />
+                    <span>{t.name}</span>
+                  </label>
+                ))}
+              </fieldset>
+            ))}
+            {taskGroups.length === 0 ? <span className="muted">No tasks with time yet</span> : null}
           </div>
         </details>
         <label className="a-field a-inline">
