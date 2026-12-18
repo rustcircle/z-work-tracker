@@ -15,6 +15,7 @@ import { TaskForm } from './TaskForm';
 import { matchingTaskIds, isTaskFilterActive } from './taskFilter';
 import { TaskFilterBar, useTaskFilter } from './TaskFilterBar';
 import { inArchiveSection } from './taskLogic';
+import { inActivityOrder } from './taskOrder';
 import './archive.css';
 
 const STOPPED_PAGE = 8;
@@ -26,7 +27,7 @@ const focusLost = (): boolean => {
   return at === null || at === document.body || !at.isConnected;
 };
 
-/** Left rail: the new-task form and the task list, active tasks first. */
+/** Left rail: the new-task form and the task list, active tasks first, and in each list the task most recently active on top. */
 export function TaskRail() {
   const { snapshot } = useAppState();
   const nav = useNav();
@@ -63,20 +64,18 @@ export function TaskRail() {
   const projectsById = useMemo(() => new Map(snapshot.projects.map((p) => [p.id, p])), [snapshot.projects]);
   const tasksById = useMemo(() => new Map(snapshot.tasks.map((t) => [t.id, t])), [snapshot.tasks]);
 
-  // Closed time per task and the most recent activity, recomputed only when the segments change.
-  const { logged, last } = useMemo(() => {
+  // Closed time per task, recomputed only when the segments change.
+  const logged = useMemo(() => {
     const logged = new Map<string, number>();
-    const last = new Map<string, number>();
     for (const s of snapshot.segments) {
-      // A billable pause is billed, not worked: it is no logged time and no activity.
+      // A billable pause is billed, not worked: it is no logged time.
       if (s.kind === 'billablePause') continue;
       const start = parseIso(s.start);
       const openHere = s.end === null && s.provisionalEnd === null;
       const end = openHere ? start : effectiveEnd(s, 0);
       logged.set(s.taskId, (logged.get(s.taskId) ?? 0) + Math.max(0, end - start));
-      last.set(s.taskId, Math.max(last.get(s.taskId) ?? 0, end));
     }
-    return { logged, last };
+    return logged;
   }, [snapshot.segments]);
 
   // Tasks that continue another one, grouped by the task they continue.
@@ -118,12 +117,12 @@ export function TaskRail() {
   const matched = snapshot.tasks.filter((t) => matching === null || matching.has(t.id) || t.id === revealId);
   // Archived tasks leave the lists below for the Archived section, and follow the filter like any other task.
   const visible = matched.filter((t) => !inArchiveSection(t));
-  const byRecent = (a: Task, b: Task): number => (last.get(b.id) ?? parseIso(b.createdAt)) - (last.get(a.id) ?? parseIso(a.createdAt));
-  const active = visible.filter((t) => t.state === 'running' || t.state === 'paused').sort((a, b) => (a.state === b.state ? byRecent(a, b) : a.state === 'running' ? -1 : 1));
-  const drafts = visible.filter((t) => t.state === 'draft').sort((a, b) => parseIso(b.createdAt) - parseIso(a.createdAt));
-  const stopped = visible.filter((t) => t.state === 'stopped').sort(byRecent);
+  // Every list is in the same order: the running task first, then the task most recently active (`byActivity`).
+  const active = inActivityOrder(visible.filter((t) => t.state === 'running' || t.state === 'paused'));
+  const drafts = inActivityOrder(visible.filter((t) => t.state === 'draft'));
+  const stopped = inActivityOrder(visible.filter((t) => t.state === 'stopped'));
   const stoppedShown = showAllStopped ? stopped : stopped.slice(0, STOPPED_PAGE);
-  const archived = matched.filter(inArchiveSection).sort(byRecent);
+  const archived = inActivityOrder(matched.filter(inArchiveSection));
   // "Archive old tasks..." has something to archive only while a stopped task is not archived yet.
   const canArchiveOld = hasArchivable(snapshot.tasks);
   const noProjects = snapshot.projects.filter((p) => !p.archived).length === 0;

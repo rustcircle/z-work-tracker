@@ -48,6 +48,11 @@ pub struct TaskView {
     pub pause_reason: Option<PauseReason>,
     pub created_at: Ts,
     pub stopped_at: Option<Ts>,
+    /// When the task was last active, which orders the task list, most recent first: the latest of its creation, its
+    /// last state change (`Task::state_stamp`) and the end of the latest time that counts on it, corrected and not
+    /// voided, one still open ending where this snapshot ends it (now here, the last heartbeat for another computer's).
+    /// Archiving, restoring and edits are not activity. Computed here, never stored. Always sent.
+    pub last_active_at: Ts,
     /// Archived by hand: still here and counted everywhere, but it can't be started, resumed or continued until it is
     /// unarchived. Always sent.
     pub archived: bool,

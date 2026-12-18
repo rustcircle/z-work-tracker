@@ -2576,6 +2576,7 @@ impl Service {
         let figures = self.figures();
         let source = self.end_source();
         let end_of = |s: &Segment| source.end_of(s);
+        let last_worked = data.last_worked(&end_of);
         let all_pieces = pieces::pieces(data, &end_of);
         let totals = task_totals(data, &all_pieces);
         let unconfirmed = pieces::unconfirmed_secs(data);
@@ -2625,6 +2626,10 @@ impl Service {
                 pause_reason: t.pause_reason.clone(),
                 created_at: t.created_at,
                 stopped_at: t.stopped_at,
+                last_active_at: last_worked
+                    .get(t.id.as_str())
+                    .map_or(t.created_at, |&worked| t.created_at.max(worked))
+                    .max(t.state_stamp.at),
                 archived: t.archived,
                 // A task deleted with its time leaves no trace, not even "an earlier task", until it is restored.
                 continued_from: t
@@ -10109,5 +10114,239 @@ mod tests {
             }
         }
         assert!(steps >= 40, "{steps} steps");
+    }
+
+    // ---- lastActiveAt, by the examples E1-E8 of the task list's ordering contract, which the IPC mock follows too
+
+    /// `hh:mm` on the day the examples happen, as the snapshot writes an instant.
+    fn hm(hhmm: &str) -> String {
+        format!("2026-03-02T{hhmm}:00Z")
+    }
+
+    fn ts(hhmm: &str) -> Ts {
+        Ts::parse(&hm(hhmm)).unwrap()
+    }
+
+    /// A project made the evening before, so that each step after it stamps at its own moment: the hybrid clock takes a
+    /// stamp past the wall clock only for a second commit within the same second. Timed runs `work`, with a heartbeat each
+    /// minute as while the app is in use: a jump with none reads as time away, saved just before a pause, which then
+    /// stamps a second later.
+    fn day_before(dir: &Path, clock: &ManualClock) -> (Service, String) {
+        clock.set("2026-03-01T18:00:00Z");
+        let mut s = open(dir, clock);
+        let p = s.create_project(&pinput("P")).unwrap();
+        (s, p)
+    }
+
+    /// Sets the clock to `hhmm` on that day, then takes the step.
+    fn at<T>(clock: &ManualClock, hhmm: &str, step: impl FnOnce() -> Result<T, CoreError>) -> T {
+        clock.set(&hm(hhmm));
+        step().unwrap()
+    }
+
+    /// The task's `lastActiveAt` as the front end reads it: always sent, an instant in UTC.
+    fn last_active(s: &Service, t: &str) -> String {
+        let snap = serde_json::to_value(s.snapshot()).unwrap();
+        let tasks = snap["tasks"].as_array().unwrap();
+        let task = tasks.iter().find(|x| x["id"] == t).unwrap();
+        task["lastActiveAt"].as_str().unwrap().to_owned()
+    }
+
+    fn by_hand(t: &str, from: &str, to: &str) -> ManualEntryInput {
+        ManualEntryInput {
+            task_id: t.to_owned(),
+            start: ts(from),
+            end: ts(to),
+            reason: String::new(),
+            subtask_id: None,
+            allow_overlap: false,
+        }
+    }
+
+    fn corrected(segment: &str, from: &str, to: &str) -> CorrectionInput {
+        CorrectionInput {
+            segment_id: segment.to_owned(),
+            start: ts(from),
+            end: ts(to),
+            reason: String::new(),
+            allow_overlap: false,
+        }
+    }
+
+    #[test]
+    fn e1_a_draft_was_last_active_when_it_was_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let (mut s, p) = day_before(dir.path(), &clock);
+        let t = at(&clock, "10:00", || s.create_task(&tinput("T", &p)));
+        clock.set(&hm("17:00"));
+        assert_eq!(last_active(&s, &t), hm("10:00"));
+    }
+
+    #[test]
+    fn e2_a_paused_task_was_last_active_when_it_was_paused() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let (mut s, p) = day_before(dir.path(), &clock);
+        let t = at(&clock, "09:00", || s.create_task(&tinput("T", &p)));
+        at(&clock, "09:05", || s.start_task(&t));
+        work(&mut s, &clock, 45);
+        s.pause_task(&t).unwrap();
+        clock.set(&hm("10:30"));
+        assert_eq!(last_active(&s, &t), hm("09:50"));
+    }
+
+    #[test]
+    fn e3_a_stop_while_paused_is_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let (mut s, p) = day_before(dir.path(), &clock);
+        let t = at(&clock, "09:00", || s.create_task(&tinput("T", &p)));
+        at(&clock, "09:05", || s.start_task(&t));
+        work(&mut s, &clock, 45);
+        s.pause_task(&t).unwrap();
+        at(&clock, "11:00", || s.stop_task(&t));
+        clock.set(&hm("12:00"));
+        assert_eq!(last_active(&s, &t), hm("11:00"));
+    }
+
+    #[test]
+    fn e4_a_draft_given_time_already_worked_was_active_when_the_time_was_added() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let (mut s, p) = day_before(dir.path(), &clock);
+        let t = at(&clock, "08:00", || s.create_task(&tinput("T", &p)));
+        at(&clock, "12:00", || {
+            s.add_draft_time(&by_hand(&t, "06:00", "07:30"), AfterDraftTime::Pause)
+        });
+        clock.set(&hm("13:00"));
+        assert_eq!(s.snapshot().tasks[0].state, TaskState::Paused);
+        assert_eq!(last_active(&s, &t), hm("12:00"));
+    }
+
+    /// An open segment counts up to where the snapshot ends it: now, for one running here.
+    #[test]
+    fn e5_a_task_running_here_is_active_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let (mut s, p) = day_before(dir.path(), &clock);
+        let t = at(&clock, "12:30", || s.create_task(&tinput("T", &p)));
+        at(&clock, "13:00", || s.start_task(&t));
+        clock.set(&hm("13:40"));
+        let snap = s.snapshot();
+        let task = snap.tasks.iter().find(|x| x.id == t).unwrap();
+        assert_eq!(task.last_active_at, snap.now);
+        assert_eq!(last_active(&s, &t), hm("13:40"));
+    }
+
+    /// One open on another computer counts up to that computer's last heartbeat, where the timeline ends it too.
+    #[test]
+    fn a_task_running_on_another_computer_is_active_up_to_its_last_heartbeat() {
+        let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let clock = ManualClock::at(T0);
+        let (mut owner, p) = day_before(there.path(), &clock);
+        let t = at(&clock, "12:30", || owner.create_task(&tinput("T", &p)));
+        at(&clock, "13:00", || owner.start_task(&t));
+        clock.set(&hm("13:40"));
+        let mut s = open(here.path(), &clock);
+        let studio = RemoteDevice {
+            name: "Studio".into(),
+            last_heartbeat: Some(ts("13:25")),
+            written_at: ts("13:25"),
+        };
+        let seen = BTreeMap::from([(owner.file().device_id.clone(), studio)]);
+        s.absorb_remote(&owner.file().data.clone(), seen, Vec::new());
+        let snap = s.snapshot();
+        let task = snap.tasks.iter().find(|x| x.id == t).unwrap();
+        assert_eq!(task.running_elsewhere.as_deref(), Some("Studio"));
+        let piece = snap.segments.iter().find(|x| x.task_id == t).unwrap();
+        assert_eq!(piece.provisional_end, Some(ts("13:25")));
+        assert_eq!(last_active(&s, &t), hm("13:25"));
+    }
+
+    /// Time counts by its corrected times: 09:00-10:00 entered by hand on a stopped task, then corrected to end at
+    /// 09:30. Entering time by hand and correcting it change no state, so nothing else is later.
+    #[test]
+    fn e6_corrected_time_counts_by_its_corrected_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let (mut s, p) = day_before(dir.path(), &clock);
+        let t = at(&clock, "07:00", || s.create_task(&tinput("T", &p)));
+        at(&clock, "08:00", || s.start_task(&t));
+        work(&mut s, &clock, 30);
+        s.stop_task(&t).unwrap();
+        let seg = at(&clock, "10:05", || {
+            s.add_manual_entry(&by_hand(&t, "09:00", "10:00"))
+        });
+        assert_eq!(last_active(&s, &t), hm("10:00"));
+        at(&clock, "10:10", || {
+            s.correct_segment(&corrected(&seg, "09:00", "09:30"))
+        });
+        clock.set(&hm("11:00"));
+        assert_eq!(last_active(&s, &t), hm("09:30"));
+    }
+
+    /// E6 read as a timed run 09:00-10:00: its pause at 10:00 is a state change, which correcting the time it closed
+    /// leaves as it was. The contract counts every state change, so 10:00 stands rather than 09:30.
+    #[test]
+    fn e6_timed_a_pause_is_still_activity_once_the_time_it_closed_is_corrected() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let (mut s, p) = day_before(dir.path(), &clock);
+        let t = at(&clock, "08:30", || s.create_task(&tinput("T", &p)));
+        at(&clock, "09:00", || s.start_task(&t));
+        work(&mut s, &clock, 60);
+        s.pause_task(&t).unwrap();
+        let seg = s.file().data.segments.keys().next().unwrap().clone();
+        at(&clock, "10:10", || {
+            s.correct_segment(&corrected(&seg, "09:00", "09:30"))
+        });
+        clock.set(&hm("11:00"));
+        let snap = s.snapshot();
+        let raw = snap.raw_segments.iter().find(|r| r.id == seg).unwrap();
+        assert_eq!((raw.end, raw.corrected), (Some(ts("09:30")), true));
+        assert_eq!(last_active(&s, &t), hm("10:00"));
+    }
+
+    #[test]
+    fn e7_voided_time_is_not_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let (mut s, p) = day_before(dir.path(), &clock);
+        let t = at(&clock, "07:00", || s.create_task(&tinput("T", &p)));
+        at(&clock, "08:00", || s.start_task(&t));
+        work(&mut s, &clock, 30);
+        s.stop_task(&t).unwrap();
+        let seg = at(&clock, "10:05", || {
+            s.add_manual_entry(&by_hand(&t, "09:00", "10:00"))
+        });
+        assert_eq!(last_active(&s, &t), hm("10:00"));
+        at(&clock, "10:06", || s.void_segment(&seg, "not worked"));
+        clock.set(&hm("11:00"));
+        assert_eq!(last_active(&s, &t), hm("08:30"));
+    }
+
+    /// Archiving is not activity, and neither is unarchiving, renaming, or deleting the task and restoring it.
+    #[test]
+    fn e8_archiving_unarchiving_renaming_and_restoring_are_not_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let (mut s, p) = day_before(dir.path(), &clock);
+        let t = at(&clock, "08:30", || s.create_task(&tinput("T", &p)));
+        at(&clock, "09:00", || s.start_task(&t));
+        work(&mut s, &clock, 60);
+        s.stop_task(&t).unwrap();
+        at(&clock, "15:00", || s.set_task_archived(&t, true));
+        assert_eq!(last_active(&s, &t), hm("10:00"));
+        at(&clock, "16:00", || s.set_task_archived(&t, false));
+        let renamed = TaskInput {
+            name: "Renamed".into(),
+            ..tinput("T", &p)
+        };
+        at(&clock, "16:30", || s.update_task(&t, &renamed));
+        at(&clock, "17:00", || s.delete_task(&t));
+        at(&clock, "17:30", || s.restore_task(&t));
+        clock.set(&hm("18:00"));
+        assert_eq!(last_active(&s, &t), hm("10:00"));
     }
 }

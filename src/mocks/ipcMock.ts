@@ -109,7 +109,7 @@ export interface MockSubtaskTags {
 }
 
 /**
- * A task as the mock stores it. Subtask time, billed seconds and the like are derived at snapshot time. `archived` may be left out
+ * A task as the mock stores it. Subtask time, billed seconds, `lastActiveAt` and the like are derived at snapshot time. `archived` may be left out
  * (it reads false), as `tags` and `activeSubtask` may.
  *
  * The clocks below are the backend's (`Task` in model.rs), and none of them is part of the snapshot. Each is left out until the task has
@@ -117,10 +117,16 @@ export interface MockSubtaskTags {
  * task deleted with its time is gone: it is discarded only while `discarded` is later than `restoredStamp` (`isDiscarded`). There is no
  * `restored` flag.
  */
-export type MockTask = Omit<Task, 'tags' | 'activeSubtask' | 'archived' | 'subtasks' | 'billedSecs' | 'unbilledSecs' | 'thinkingSecs' | 'pauseSecs' | 'unconfirmedSecs'> &
+export type MockTask = Omit<Task, 'tags' | 'activeSubtask' | 'archived' | 'subtasks' | 'billedSecs' | 'unbilledSecs' | 'thinkingSecs' | 'pauseSecs' | 'unconfirmedSecs' | 'lastActiveAt'> &
   Partial<Pick<Task, 'tags' | 'activeSubtask' | 'archived'>> & {
     /** Only overrides, by subtask id: left out while there are none, as the backend leaves the field out. Not part of the snapshot, which shows each item's `tags`. */
     subtaskTags?: Record<string, MockSubtaskTags>;
+    /**
+     * When its state last changed (`state_stamp`): set when the task is created and moved on by every start, pause, resume and stop (`setState`), as the
+     * backend does. A task a test or a seed wrote by hand has none, and its stop (`stoppedAt`) stands for it. It is one of the three things `lastActiveAt` is
+     * the latest of (`lastActiveOf`), and is not part of the snapshot.
+     */
+    stateStamp?: Stamp;
     /** When `archived` last changed (`archivedStamp`). */
     archivedStamp?: Stamp;
     /** When it was last deleted, by `delete_draft` or `delete_task` (`deleted_stamp`), and moved on by a restore. */
@@ -536,7 +542,7 @@ function closeAllAndPause(s: MockState, reason: PauseReason): string[] {
   for (const t of s.tasks) {
     if (t.state === 'running' && !t.runningElsewhere) {
       closeOwn(s, t.id);
-      setState(t, 'paused', reason);
+      setState(s, t, 'paused', reason);
       names.push(t.name);
     }
   }
@@ -680,6 +686,36 @@ function resolveColor(s: MockState, wanted: string, taken: readonly string[], un
 /** Tags are a set: their order is no change. */
 const sameTags = (a: string[], b: string[]): boolean => a.length === b.length && a.every((t) => b.includes(t));
 
+/**
+ * `last_active_at` of every live task, by id, in seconds: the latest of
+ *  - when it was created,
+ *  - when its state last changed (`stateStamp`: a start, pause, resume, stop, or the pause that time added to a draft puts it in), and
+ *  - the start and the end of each of its segments that still counts, as corrected. A voided one counts for nothing, and one still open ends
+ *    where the snapshot ends open time (`endOf`): now on this computer, the last heartbeat on another.
+ * Archiving, restoring, editing and billing are none of these, so none of them moves it. A task with no `stateStamp` (one a test or a seed wrote
+ * by hand) has its stop standing for the last change of state, which is the instant the backend stamps with it.
+ */
+function lastActiveOf(s: MockState): Map<string, number> {
+  const open = endOf(s);
+  const latest = new Map<string, number>();
+  const raise = (taskId: string, sec: number): void => {
+    const known = latest.get(taskId);
+    if (known === undefined || sec > known) latest.set(taskId, sec);
+  };
+  for (const t of s.tasks) {
+    raise(t.id, parseIso(t.createdAt));
+    const changed = t.stateStamp?.at ?? t.stoppedAt;
+    if (changed !== null) raise(t.id, parseIso(changed));
+  }
+  for (const seg of s.segments) {
+    const eff = effective(seg);
+    if (eff === null || !latest.has(seg.taskId)) continue;
+    raise(seg.taskId, eff[0]);
+    raise(seg.taskId, eff[1] ?? open(seg));
+  }
+  return latest;
+}
+
 /** A read gives the revision as it is. Anything else counts as a write, which is the only thing that raises it in the backend. */
 function snapshot(s: MockState, read = false): Snapshot {
   // A summary counts as a task here, as in the backend: it names its project, and a delete can leave it the last thing that does.
@@ -689,6 +725,7 @@ function snapshot(s: MockState, read = false): Snapshot {
   const billed = billedSets(s);
   const totals = taskTotals(all, billed.segments, billed.pauses);
   const unconfirmed = unconfirmedSecs(s.gaps.filter((g) => input.liveTasks.has(g.taskId)));
+  const lastActive = lastActiveOf(s);
   const figures = projectFigures(billingData(s), input, s.systemZone, endOf(s));
   const segments = all
     .map((p) => ({
@@ -759,6 +796,7 @@ function snapshot(s: MockState, read = false): Snapshot {
         pauseSecs: tt?.pauseSecs ?? 0,
         unconfirmedSecs: unconfirmed.get(t.id) ?? 0,
         archived: t.archived ?? false,
+        lastActiveAt: toIso(lastActive.get(t.id) ?? parseIso(t.createdAt)),
       };
     }),
     recentlyDeleted: recentlyDeleted(s),
@@ -830,6 +868,7 @@ export function isDiscarded(t: MockTask): t is MockTask & { discarded: Stamp } {
 function withoutBookkeeping(stored: MockTask): MockTask {
   const shown = { ...stored };
   delete shown.subtaskTags;
+  delete shown.stateStamp;
   delete shown.archivedStamp;
   delete shown.deletedStamp;
   delete shown.discarded;
@@ -952,9 +991,11 @@ function closeOwn(s: MockState, taskId: string): void {
   }
 }
 
-function setState(t: MockTask, state: TaskState, reason: PauseReason | null): void {
+/** `Shared::set_state`: the state and why, and the state's own clock moves on past the one it had (`ctx.next`: now, or a second after the old stamp if that is not yet later). */
+function setState(s: MockState, t: MockTask, state: TaskState, reason: PauseReason | null): void {
   t.state = state;
   t.pauseReason = reason;
+  t.stateStamp = stampAfter(s, t.stateStamp ?? NEVER);
 }
 
 /** What starting, resuming or continuing an archived task is refused with (`conflict`). */
@@ -975,13 +1016,13 @@ function begin(s: MockState, id: string, required: TaskState, action: string) {
   for (const other of s.tasks) {
     if (other.id !== id && other.state === 'running' && !other.runningElsewhere) {
       closeOwn(s, other.id);
-      setState(other, 'paused', { kind: 'autoPaused', byTaskId: id });
+      setState(s, other, 'paused', { kind: 'autoPaused', byTaskId: id });
       autoPausedTaskId = other.id;
       autoPausedTaskName = other.name;
     }
   }
   s.segments.push({ id: newId(s, 'seg'), taskId: id, deviceId: DEVICE_ID, start: toIso(s.now), end: null, provisionalEnd: null, subtaskId: t.activeSubtask ?? null });
-  setState(t, 'running', null);
+  setState(s, t, 'running', null);
   s.warm = true;
   s.lastWorked = id;
   return { autoPausedTaskId, autoPausedTaskName, snapshot: snapshot(s) };
@@ -1170,7 +1211,7 @@ function closeBackupRunning(s: MockState, heartbeat: number | null): string[] {
     const t = s.tasks.find((x) => x.id === seg.taskId);
     if (!t) continue;
     const stillOpen = s.segments.some((x) => x.taskId === t.id && x.end === null);
-    if (t.state === 'running' && !stillOpen) setState(t, 'paused', { kind: 'backupRestored' });
+    if (t.state === 'running' && !stillOpen) setState(s, t, 'paused', { kind: 'backupRestored' });
     names.push(t.name);
   }
   return names;
@@ -1436,9 +1477,9 @@ function phase2(s: MockState, cmd: string, a: Record<string, unknown>): unknown 
       s.segments.push(seg);
       addAudit(s, 'segment', id, 'manualEntry', reason, null, segJson(seg));
       if (then === 'start') return { id, ...begin(s, t.id, 'draft', 'start') };
-      setState(t, 'paused', { kind: 'user' });
+      setState(s, t, 'paused', { kind: 'user' });
       if (then === 'finish') {
-        setState(t, 'stopped', null);
+        setState(s, t, 'stopped', null);
         t.stoppedAt = toIso(s.now);
       }
       return { id, autoPausedTaskId: null, autoPausedTaskName: null, snapshot: snapshot(s) };
@@ -1881,7 +1922,7 @@ function endRunningElsewhere(s: MockState, taskId: string): void {
   const t = s.tasks.find((x) => x.id === taskId);
   if (!t || s.segments.some((x) => x.taskId === taskId && isOpen(x))) return;
   t.runningElsewhere = null;
-  if (t.state === 'running') setState(t, 'paused', { kind: 'syncReconciled' });
+  if (t.state === 'running') setState(s, t, 'paused', { kind: 'syncReconciled' });
 }
 
 function leaseTakeOver(s: MockState, expected: TakeOverExpected | undefined, mode: TakeOverMode): TakeOverResult {
@@ -2323,7 +2364,7 @@ function dispatch(s: MockState, cmd: string, a: Record<string, unknown>): unknow
       const id = newId(s, 'task');
       s.tasks.push({
         id, name, projectId: input.projectId, description: assignSubtaskIds(input.description, undefined, () => newId(s, 'sub')), state: 'draft',
-        pauseReason: null, createdAt: toIso(s.now), stoppedAt: null, runningElsewhere: null,
+        pauseReason: null, createdAt: toIso(s.now), stateStamp: stamp(s), stoppedAt: null, runningElsewhere: null,
         continuedFrom: input.continuedFrom ?? null, tags: input.tags ?? [], activeSubtask: null,
       });
       return { id, snapshot: snapshot(s) };
@@ -2409,14 +2450,14 @@ function dispatch(s: MockState, cmd: string, a: Record<string, unknown>): unknow
       if (t.state !== 'running') throw err('illegal_transition', `cannot pause a task that is ${t.state}`);
       if (t.runningElsewhere) throw err('running_elsewhere', `this task is running on another device (${t.runningElsewhere}); pause it there`);
       closeOwn(s, t.id);
-      setState(t, 'paused', { kind: 'user' });
+      setState(s, t, 'paused', { kind: 'user' });
       return snapshot(s);
     }
     case 'stop_task': {
       const t = task(s, a.id as string);
       if (t.state !== 'running' && t.state !== 'paused') throw err('illegal_transition', `cannot stop a task that is ${t.state}`);
       closeOwn(s, t.id);
-      setState(t, 'stopped', null);
+      setState(s, t, 'stopped', null);
       t.stoppedAt = toIso(s.now);
       return snapshot(s);
     }

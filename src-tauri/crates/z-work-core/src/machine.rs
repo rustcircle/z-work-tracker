@@ -978,11 +978,11 @@ impl Shared {
         Ok(())
     }
 
-    /// The stopped tasks last worked before `before`, by id: live, not archived, and with their stop and the end of the
-    /// latest time that counts on them (`end_of` for one still open) both earlier than `before`. `before` itself is not
-    /// earlier. A task with neither a stop nor any such time has nothing to go by and is left as it is.
+    /// The end of the latest time that counts on each task, by task id, in one pass over the segments: of every segment
+    /// not voided, by its corrected times, one still open ending at `end_of`. An end is never before its start. A task
+    /// with no such time is left out. Deleted tasks are in it too: readers pick the tasks they show.
     #[must_use]
-    pub fn archivable_before(&self, before: Ts, end_of: &dyn Fn(&Segment) -> Ts) -> Vec<String> {
+    pub(crate) fn last_worked(&self, end_of: &dyn Fn(&Segment) -> Ts) -> BTreeMap<&str, Ts> {
         let mut last_end: BTreeMap<&str, Ts> = BTreeMap::new();
         for seg in self.segments.values() {
             let Some((start, end)) = seg.effective() else {
@@ -992,6 +992,15 @@ impl Shared {
             let last = last_end.entry(seg.task_id.as_str()).or_insert(end);
             *last = (*last).max(end);
         }
+        last_end
+    }
+
+    /// The stopped tasks last worked before `before`, by id: live, not archived, and with their stop and the end of the
+    /// latest time that counts on them (`end_of` for one still open) both earlier than `before`. `before` itself is not
+    /// earlier. A task with neither a stop nor any such time has nothing to go by and is left as it is.
+    #[must_use]
+    pub fn archivable_before(&self, before: Ts, end_of: &dyn Fn(&Segment) -> Ts) -> Vec<String> {
+        let last_end = self.last_worked(end_of);
         self.tasks
             .values()
             .filter(|t| t.is_live() && !t.archived && t.state == TaskState::Stopped)

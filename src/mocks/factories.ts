@@ -44,12 +44,15 @@ export function fullProject(p: Partial<Project> & Pick<Project, 'id'>): Project 
 }
 
 export function fullTask(t: Partial<Task> & Pick<Task, 'id' | 'projectId'>): Task {
+  const createdAt = t.createdAt ?? '2026-01-01T00:00:00Z';
   return {
     name: t.id,
     description: null,
     state: 'draft',
     pauseReason: null,
-    createdAt: '2026-01-01T00:00:00Z',
+    createdAt,
+    // A fresh store gives a task nothing but its creation to be active at, whatever `createdAt` a test chooses for it.
+    lastActiveAt: createdAt,
     stoppedAt: null,
     runningElsewhere: null,
     continuedFrom: null,

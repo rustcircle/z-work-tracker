@@ -82,6 +82,13 @@ export interface Task {
   state: TaskState;
   pauseReason: PauseReason | null;
   createdAt: string;
+  /**
+   * When the task was last active, which the task list orders by (newest first, a running task before all): the latest of when it was
+   * created, when its state last changed (a start, pause, resume or stop), and the start and end of each of its segments that still
+   * counts, as corrected; a segment still open counts up to the snapshot's end of open time. Archiving, restoring, editing and billing
+   * are not activity. Always sent, and never before `createdAt`.
+   */
+  lastActiveAt: string;
   stoppedAt: string | null;
   runningElsewhere: string | null;
   /** The earlier task this one continues. Each copy is a separate task. */
