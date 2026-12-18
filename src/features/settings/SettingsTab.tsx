@@ -8,6 +8,7 @@ import { AuditSection } from './AuditSection';
 import { DefaultRateSection } from './DefaultRateSection';
 import { BackupsSection } from './BackupsSection';
 import { BillingPrefixSection } from './BillingPrefixSection';
+import { RecentlyDeletedSection } from './RecentlyDeletedSection';
 import { RemindersSection } from './RemindersSection';
 import { TagsSection } from './TagsSection';
 import { TemplatesSection } from './TemplatesSection';
@@ -34,6 +35,7 @@ const SECTIONS: { id: string; title: string; render: () => ReactNode }[] = [
   { id: 'sync', title: 'Sync between devices', render: () => <SyncSection /> },
   { id: 'backups', title: 'Backups', render: () => <BackupsSection /> },
   { id: 'versions', title: 'Versions', render: () => <VersionsSection /> },
+  { id: 'recently-deleted', title: 'Recently deleted', render: () => <RecentlyDeletedSection /> },
   { id: 'audit', title: 'History of changes', render: () => <AuditSection /> },
   { id: 'setup', title: 'Setup', render: () => <RerunSetup /> },
   { id: 'about', title: 'About', render: () => <AboutSection /> },

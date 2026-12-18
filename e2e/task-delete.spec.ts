@@ -53,7 +53,7 @@ async function openDetails(page: Page, name: string, onDay = WED): Promise<Locat
   return details;
 }
 const review = (page: Page): Locator => page.getByRole('dialog', { name: 'Delete this task?' });
-const last = (page: Page, name: string): Locator => page.getByRole('dialog', { name: `Delete “${name}” for good?` });
+const last = (page: Page, name: string): Locator => page.getByRole('dialog', { name: `Delete “${name}”?` });
 
 test.describe('deleting a task', () => {
   test('from a Timeline entry, through Details and two dialogs, takes the task, its entries, its totals and its place in the selection', async ({ page }) => {
@@ -85,7 +85,7 @@ test.describe('deleting a task', () => {
     await expect(trigger).toHaveCSS('background-color', 'rgb(185, 28, 28)');
     await trigger.click();
 
-    // The review: the task, what goes, the whole task, and no way back but a backup.
+    // The review: the task, what goes, the whole task, where it comes back from for 32 days, and a backup after that.
     const first = review(page);
     await expect(first).toBeVisible();
     const logged = await loggedOf(page, 't-home');
@@ -93,7 +93,8 @@ test.describe('deleting a task', () => {
     await expect(first.getByLabel('What goes with it')).toContainText(`${hm(logged.secs)} on ${logged.days} days`);
     await expect(first.getByLabel('What goes with it')).toContainText(/Earnings\s*€[\d,]+\.\d\d/);
     await expect(first).toContainText("This removes the whole task and all its time, not only one day's entry.");
-    await expect(first).toContainText("This can't be undone in the app. The only way back is to restore a backup made before the delete (Settings, Backups)");
+    await expect(first).toContainText('You can restore the task, with all its time, from Settings > Recently deleted for 32 days. After 32 days, the only way back is a backup made before the delete (Settings, Backups)');
+    await expect(first).not.toContainText(/undone|for good|permanent/i);
     await expect(first.getByRole('button', { name: 'Keep it' })).toBeFocused();
     // Enter does nothing on Keep it, nor on Continue; Space does nothing on Continue.
     await advance(page, 2);
@@ -112,7 +113,8 @@ test.describe('deleting a task', () => {
     await expect(second).toBeVisible();
     await expect(first).toHaveCount(0);
     await expect(second.getByRole('button', { name: 'Keep it' })).toBeFocused();
-    await expect(second).toContainText(`This deletes “Homepage layout” and the ${hm(logged.secs)} logged on it from Mock PC and from synced devices.`);
+    await expect(second).toContainText(`This deletes “Homepage layout” and the ${hm(logged.secs)} logged on it from Mock PC and from synced devices. You can restore it from Settings > Recently deleted for 32 days.`);
+    await expect(second).not.toContainText(/undone|for good|permanent/i);
     await advance(page, 2);
     await page.keyboard.press('Enter');
     await expect(second).toBeVisible();

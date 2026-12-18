@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { Project, RequiredField, Task } from '../../lib/types';
 import { fullProject, fullTask } from '../../mocks/factories';
-import { coldMissing, controlsFor, missingText, pauseReasonText, requiredToStart, validateTask } from './taskLogic';
+import { ARCHIVED_WHY, canArchive, coldMissing, controlsFor, inArchiveSection, missingText, pauseReasonText, requiredToStart, validateTask } from './taskLogic';
 
 const project = (o: Partial<Project> = {}): Project => fullProject({ id: 'p1', name: 'Brand', createdAt: '', hasTasks: false, ...o });
 const task = (o: Partial<Task> = {}): Task => fullTask({ id: 't1', name: 'Logo', projectId: 'p1', createdAt: '', ...o });
@@ -44,6 +44,43 @@ describe('controlsFor', () => {
     expect(enabled(task({ state: 'draft' }), archived)).toEqual([]);
     expect(enabled(task({ state: 'paused' }), archived)).toEqual(['stop']);
     expect(controlsFor(task({ state: 'draft' }), archived).start.why).toContain('archived');
+  });
+});
+
+describe('an archived task', () => {
+  it('can be neither started nor resumed, warm or cold, and says why', () => {
+    const paused = task({ state: 'paused', archived: true });
+    expect(enabled(paused)).toEqual(['stop']);
+    expect(controlsFor(paused, project()).resume).toEqual({ enabled: false, why: ARCHIVED_WHY });
+    // Cold, Resume opens the form of a task that continues this one, which the backend refuses for an archived task as well.
+    expect(controlsFor(paused, project(), { warm: false, coldRequired: [] }).resume).toEqual({ enabled: false, why: ARCHIVED_WHY });
+    // The reason is the archive's, ahead of the project's.
+    expect(controlsFor(paused, project({ archived: true })).resume.why).toBe(ARCHIVED_WHY);
+    expect(controlsFor(paused, undefined).resume.why).toBe(ARCHIVED_WHY);
+    expect(enabled(task({ state: 'draft', archived: true }))).toEqual([]);
+    expect(controlsFor(task({ state: 'draft', archived: true }), project()).start.why).toBe(ARCHIVED_WHY);
+    expect(enabled(task({ state: 'stopped', archived: true }))).toEqual([]);
+  });
+
+  it('leaves a task that is not archived exactly as it was', () => {
+    expect(enabled(task({ state: 'paused', archived: false }))).toEqual(['resume', 'stop']);
+    expect(enabled(task({ state: 'draft', archived: false }))).toEqual(['start']);
+    // A task running when another computer archived it keeps its timer and can be stopped.
+    expect(enabled(task({ state: 'running', archived: true }))).toEqual(['pause', 'stop']);
+  });
+});
+
+describe('canArchive and inArchiveSection', () => {
+  const states = ['draft', 'running', 'paused', 'stopped'] as const;
+
+  it('only a stopped or a paused task that is not archived can be archived', () => {
+    expect(states.filter((state) => canArchive({ state, archived: false }))).toEqual(['paused', 'stopped']);
+    expect(states.filter((state) => canArchive({ state, archived: true }))).toEqual([]);
+  });
+
+  it('a stopped or paused archived task is in the Archived section, and a running one stays in view', () => {
+    expect(states.filter((state) => inArchiveSection({ state, archived: true }))).toEqual(['paused', 'stopped']);
+    expect(states.filter((state) => inArchiveSection({ state, archived: false }))).toEqual([]);
   });
 });
 
