@@ -323,6 +323,13 @@ fn read_only_refuses_every_shared_change_and_allows_prefs() {
             .map(drop),
         ),
         ("delete_task", s.delete_task(&t2)),
+        ("set_task_archived", s.set_task_archived(&t4, true)),
+        (
+            "archive_tasks_before",
+            s.archive_tasks_before("2026-03-03T00:00:00Z").map(drop),
+        ),
+        // Refused before it looks at the task, which isn't even deleted.
+        ("restore_task", s.restore_task(&t2)),
         ("start_task", s.start_task(&t3).map(drop)),
         (
             "add_draft_time",
@@ -431,6 +438,59 @@ fn read_only_refuses_every_shared_change_and_allows_prefs() {
     assert!(!s.lease.want_claim, "nothing here asked for the lease");
     assert_eq!(s.lease.last_change_at, None);
     assert!(s.snapshot().lease.read_only);
+}
+
+/// Plan C3: a task deleted with its time on one computer and restored on the other is live on both, whichever of them
+/// syncs first after the restore, and the two hold the same data.
+#[test]
+fn two_devices_delete_then_restore() {
+    for desktop_first in [true, false] {
+        let (cloud, a, b) = two();
+        a.tick();
+        b.tick();
+        let (_, t) = a.task("Client", "Design");
+        a.s().start_task(&t).unwrap();
+        cloud.advance(1800);
+        a.s().stop_task(&t).unwrap();
+        a.s().delete_task(&t).unwrap();
+        a.tick();
+        sync_all(&[&a, &b]);
+        assert!(b.s().file().data.tasks[&t].is_discarded());
+        assert_eq!(b.s().snapshot().recently_deleted.len(), 1);
+        assert!(b.s().snapshot().tasks.iter().all(|x| x.id != t));
+
+        // The desktop leaves the lease after 15 idle minutes, and the laptop restores the task.
+        minutes(&cloud, &[&a, &b], 15);
+        assert_eq!((a.state(), b.state()), (FREE, FREE));
+        b.s().restore_task(&t).unwrap();
+        b.tick();
+        assert_eq!(b.state(), MINE);
+        if desktop_first {
+            sync_all(&[&a, &b]);
+        } else {
+            sync_all(&[&b, &a]);
+        }
+        for d in [&a, &b] {
+            let snap = d.s().snapshot();
+            assert!(
+                snap.tasks.iter().any(|x| x.id == t),
+                "{} shows it",
+                d.name()
+            );
+            assert!(
+                snap.raw_segments.iter().any(|x| x.task_id == t),
+                "{} shows its time",
+                d.name()
+            );
+            assert!(snap.recently_deleted.is_empty(), "{}", d.name());
+            assert!(!d.s().file().data.tasks[&t].is_discarded());
+        }
+        assert_eq!(
+            a.s().file().data,
+            b.s().file().data,
+            "the same data on both, desktop first: {desktop_first}"
+        );
+    }
 }
 
 /// Test 13.

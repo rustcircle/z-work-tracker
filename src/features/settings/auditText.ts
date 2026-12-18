@@ -29,6 +29,10 @@ const ACTION: Record<string, string> = {
   create: 'created',
   requestPause: 'pause requested from this computer for a task running elsewhere',
   delete: 'deleted, with all its time',
+  // A task put away by hand and put back (one entry for each, and one for a whole "archive old tasks" run). A task brought back from
+  // Recently deleted is "restore", worded above.
+  archive: 'archived',
+  unarchive: 'unarchived',
   removed: 'removed',
   // Another computer stopped responding, so a running entry of it was closed at the last moment it was known to be running.
   settleLost: 'closed for a computer that stopped responding',
@@ -135,7 +139,7 @@ export function summarize(value: unknown, zone: string, hide = false): string {
     const kind = str(value.kind);
     return `${spanText(start, str(value.end), zone)}${kind ? ` (${GAP_KIND[kind] ?? kind})` : ''}`;
   }
-  // A deleted task: what it was called and where it was, and how much went with it.
+  // A deleted task, or one brought back from Recently deleted (the same record): what it was called and where it was, and how much went or came with it.
   const taskName = str(value.name);
   if (taskName !== null && typeof value.segments === 'number' && typeof value.pauses === 'number') {
     const project = str(value.project);
@@ -144,6 +148,11 @@ export function summarize(value: unknown, zone: string, hide = false): string {
     const pauses = value.pauses > 0 ? `, ${value.pauses} billable ${value.pauses === 1 ? 'pause' : 'pauses'}` : '';
     return `“${taskName}”${project === null ? '' : ` in ${project}`}${state === null ? '' : `, ${state}`}, ${entries}${pauses}`;
   }
+  // A task archived or put back: the one flag that changed.
+  if (typeof value.archived === 'boolean' && Object.keys(value).length === 1) return value.archived ? 'archived' : 'not archived';
+  // A whole "archive old tasks" run: how many tasks it took, and the moment their last work lies before.
+  const archivedBefore = str(value.archivedBefore);
+  if (archivedBefore !== null && typeof value.count === 'number') return `${value.count} ${value.count === 1 ? 'task' : 'tasks'} last worked before ${whenText(archivedBefore, zone)}`;
   // A pause request: the other computer's segment, and when it was asked for.
   const requestedAt = str(value.at);
   if (str(value.segmentId) !== null && requestedAt !== null && Object.keys(value).length === 2) return `asked at ${whenText(requestedAt, zone)}`;

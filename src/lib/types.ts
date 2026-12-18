@@ -82,6 +82,13 @@ export interface Task {
   state: TaskState;
   pauseReason: PauseReason | null;
   createdAt: string;
+  /**
+   * When the task was last active, which the task list orders by (newest first, a running task before all): the latest of when it was
+   * created, when its state last changed (a start, pause, resume or stop), and the start and end of each of its segments that still
+   * counts, as corrected; a segment still open counts up to the snapshot's end of open time. Archiving, restoring, editing and billing
+   * are not activity. Always sent, and never before `createdAt`.
+   */
+  lastActiveAt: string;
   stoppedAt: string | null;
   runningElsewhere: string | null;
   /** The earlier task this one continues. Each copy is a separate task. */
@@ -97,6 +104,11 @@ export interface Task {
   pauseSecs: number;
   /** Away with no answer yet: counted nowhere until confirmed. */
   unconfirmedSecs: number;
+  /**
+   * Archived by hand (`setTaskArchived`). An archived task stays in the snapshot and its time counts everywhere, but it can't be
+   * started, resumed or continued until it is unarchived. Always sent: a task never archived reads false.
+   */
+  archived: boolean;
 }
 
 /** Fields that must be filled before the first start of a launch. Data-driven: tags join this later. */
@@ -702,6 +714,28 @@ export interface ClockBehindView {
   capped: boolean;
 }
 
+/**
+ * A task deleted in the last 32 days, which `restoreTask` brings back. The list is `Snapshot.recentlyDeleted`: it is cut at 32 days
+ * from `deletedAt`, and nothing is purged after that, only hidden (a backup is the way back then).
+ */
+export interface DeletedTask {
+  id: string;
+  name: string;
+  projectId: string;
+  /** When it was deleted: `YYYY-MM-DDTHH:MM:SSZ`. */
+  deletedAt: string;
+  /** `draft` went through `deleteDraft` and held no time. `withTime` went through `deleteTask`, with everything logged on it. */
+  kind: 'draft' | 'withTime';
+  /** Seconds logged on the task that count again when it is restored. Always 0 for a draft. */
+  loggedSecs: number;
+}
+
+/** The answer to `archiveTasksBefore`: how many tasks it archived, and the data as it is then. */
+export interface ArchiveBeforeResult {
+  snapshot: Snapshot;
+  count: number;
+}
+
 export interface Snapshot {
   /** The backend's count of committed changes when this was built. A lower count than one already adopted is an older reply. */
   revision: number;
@@ -712,6 +746,8 @@ export interface Snapshot {
   tzdbVersion: string;
   projects: Project[];
   tasks: Task[];
+  /** Deleted in the last 32 days and so restorable, newest first and by id for the same instant. Always sent, empty when there are none. */
+  recentlyDeleted: DeletedTask[];
   segments: Segment[];
   shifts: ShiftVersion[];
   rates: RateVersion[];

@@ -13,8 +13,9 @@ fn yes() -> bool {
     true
 }
 
-/// Version-stamped writer info for last-writer-wins.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Version-stamped writer info for last-writer-wins. Stamps order by `at`, then by `by`, the field order: the order every
+/// merge goes by.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Stamp {
     pub at: Ts,
     pub by: String,
@@ -172,8 +173,9 @@ pub struct Task {
     pub deleted: bool,
     pub deleted_stamp: Stamp,
     /// Deleted on purpose, with all its logged time. Where `deleted` gives way to logged time, this
-    /// outranks everything and never clears. The segments stay in the file, for backups and merges,
-    /// and `is_live` keeps them from everything that reads them, even ones that arrive afterwards.
+    /// outranks everything and never clears: only a later `restored_stamp` undoes it (`is_discarded`). The
+    /// segments stay in the file, for backups and merges, and `is_live` keeps them from everything that reads
+    /// them, even ones that arrive afterwards. Read it through `is_discarded`.
     #[serde(default)]
     pub discarded: Option<Stamp>,
     /// The task this one continues. Set once at creation, for traceability.
@@ -200,6 +202,27 @@ pub struct Task {
     /// empty, so a task without any is written exactly as 1.3 wrote it. See `subtasks::effective`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub subtask_tags: BTreeMap<String, SubtaskTags>,
+    // The fields below (1.6) are left out until set, so a task never archived or restored is written exactly as 1.5
+    // wrote it. Each clock is named for its field plus `Stamp`: 1.4 and 1.5 keep these keys in `extra` and merge a field
+    // and its clock as one pair by that clock (`merge::merge_extra`), so an unarchive passing through them still wins.
+    /// Archived by hand: out of the task list, with its time still counted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
+    /// The clock of `archived`. A copy without it, from before 1.6 or never archived, is older than any edit.
+    #[serde(
+        default,
+        rename = "archivedStamp",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub archived_stamp: Option<Stamp>,
+    /// When the task was last restored. A clock alone: the task is deleted with its time only while `discarded` is
+    /// later (`is_discarded`).
+    #[serde(
+        default,
+        rename = "restoredStamp",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub restored_stamp: Option<Stamp>,
     /// Fields of a later version, kept as they came and written back, so this version passes them on unchanged.
     #[serde(flatten)]
     pub extra: Extra,
@@ -233,10 +256,19 @@ pub struct SubtaskTags {
 
 impl Task {
     /// A deleted draft is gone. If another device logged time on it meanwhile, the time wins. A task
-    /// deleted with its time is gone whatever happens to it, and that time with it.
+    /// deleted with its time is gone whatever happens to it, and that time with it, until it is restored.
     #[must_use]
     pub fn is_live(&self) -> bool {
-        self.discarded.is_none() && (!self.deleted || self.state != TaskState::Draft)
+        !self.is_discarded() && (!self.deleted || self.state != TaskState::Draft)
+    }
+
+    /// Deleted with its time, and not restored since: `discarded` is later than the last restore. Both clocks only move
+    /// forward, in an edit and in a merge, so a delete after a restore takes the task away again.
+    #[must_use]
+    pub fn is_discarded(&self) -> bool {
+        self.discarded
+            .as_ref()
+            .is_some_and(|d| self.restored_stamp.as_ref().is_none_or(|r| r < d))
     }
 
     /// The tags a subtask keeps, as stored: `None` when it has the task's.
@@ -1051,6 +1083,68 @@ mod tests {
         let segment: Segment = serde_json::from_str(SEGMENT_1_3).unwrap();
         assert!(segment.extra.is_empty());
         assert_eq!(serde_json::to_string(&segment).unwrap(), SEGMENT_1_3);
+    }
+
+    /// A task never archived or restored, as every task before 1.6 is, writes none of the keys 1.6 adds.
+    #[test]
+    fn untouched_task_writes_no_new_keys() {
+        let task: Task = serde_json::from_str(TASK_1_3).unwrap();
+        assert!(!task.archived && task.archived_stamp.is_none() && task.restored_stamp.is_none());
+        assert!(
+            task.extra.is_empty(),
+            "the 1.6 fields are typed, not a later version's"
+        );
+        let written = serde_json::to_value(&task).unwrap();
+        for key in ["archived", "archivedStamp", "restoredStamp"] {
+            assert!(written.get(key).is_none(), "{key} written");
+        }
+        assert_eq!(serde_json::to_string(&task).unwrap(), TASK_1_3);
+    }
+
+    /// Each 1.6 clock is written beside its field under the name 1.4 and 1.5 pair it by, after the fields they know. An
+    /// unarchive keeps the clock alone, which is how those builds clear a field.
+    #[test]
+    fn archive_and_restore_write_each_clock_beside_its_field() {
+        let mut task: Task = serde_json::from_str(TASK_1_3).unwrap();
+        let at = |t: &str| Stamp {
+            at: Ts::parse(t).unwrap(),
+            by: "d2".into(),
+        };
+        task.archived = true;
+        task.archived_stamp = Some(at("2026-11-05T10:00:00Z"));
+        task.restored_stamp = Some(at("2026-11-05T11:00:00Z"));
+        let text = serde_json::to_string(&task).unwrap();
+        let added = r#","archived":true,"archivedStamp":{"at":"2026-11-05T10:00:00Z","by":"d2"},"restoredStamp":{"at":"2026-11-05T11:00:00Z","by":"d2"}}"#;
+        assert_eq!(text, format!("{}{added}", &TASK_1_3[..TASK_1_3.len() - 1]));
+        assert_eq!(serde_json::from_str::<Task>(&text).unwrap(), task);
+        task.archived = false;
+        let unarchived = serde_json::to_value(&task).unwrap();
+        assert!(unarchived.get("archived").is_none());
+        assert_eq!(
+            unarchived["archivedStamp"],
+            json!({"at": "2026-11-05T10:00:00Z", "by": "d2"})
+        );
+    }
+
+    /// Restored when the restore is at or after the latest delete; deleted again by any later one.
+    #[test]
+    fn a_task_is_discarded_while_its_delete_is_later_than_its_restore() {
+        let mut task: Task = serde_json::from_str(TASK_1_3).unwrap();
+        let at = |secs: i64, by: &str| Stamp {
+            at: now().later(secs),
+            by: by.into(),
+        };
+        assert!(!task.is_discarded() && task.is_live());
+        task.restored_stamp = Some(at(1, "a"));
+        assert!(!task.is_discarded(), "a restore alone deletes nothing");
+        task.discarded = Some(at(2, "a"));
+        assert!(task.is_discarded() && !task.is_live());
+        task.restored_stamp = Some(at(2, "a"));
+        assert!(!task.is_discarded() && task.is_live(), "the same clock");
+        task.restored_stamp = Some(at(2, "b"));
+        assert!(task.is_live(), "the same moment, by a later device");
+        task.discarded = Some(at(3, "a"));
+        assert!(task.is_discarded() && !task.is_live());
     }
 
     #[test]

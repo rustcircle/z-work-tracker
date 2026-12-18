@@ -17,8 +17,9 @@ fn canonical<T: Serialize>(v: &T) -> String {
     serde_json::to_string(v).unwrap_or_default()
 }
 
+/// `at`, then `by`: the order of `Stamp` itself, which `Task::is_discarded` compares by too.
 fn stamp_cmp(a: &Stamp, b: &Stamp) -> Ordering {
-    a.at.cmp(&b.at).then_with(|| a.by.cmp(&b.by))
+    a.cmp(b)
 }
 
 /// Last writer wins by stamp, with the content as a final tie-break so the order stays total.
@@ -191,6 +192,12 @@ fn merge_task(a: &Task, b: &Task) -> Task {
         .then_with(|| state_key(a).cmp(&state_key(b)))
         != Ordering::Less;
     let state = if state_from_a { a } else { b };
+    let (archived, archived_stamp) = late_field(
+        &a.archived,
+        &a.archived_stamp,
+        &b.archived,
+        &b.archived_stamp,
+    );
     Task {
         id: a.id.clone(),
         name,
@@ -213,8 +220,28 @@ fn merge_task(a: &Task, b: &Task) -> Task {
         active_subtask,
         active_subtask_stamp,
         subtask_tags,
+        archived,
+        archived_stamp,
+        // The later restore, as 1.4 and 1.5 merge this clock alone: undoing a delete only counts against `discarded`
+        // (`Task::is_discarded`), and both only move forward, so the merge stays a join.
+        restored_stamp: sticky(&a.restored_stamp, &b.restored_stamp),
         extra: merge_extra(&a.extra, &b.extra),
     }
+}
+
+/// `field` for a field whose clock a copy may not have: one from before the field, or never edited. A missing clock is
+/// `Stamp::default()`, older than any edit. The value and the clock come whole from one copy, so a merge of two copies
+/// without the clock writes none either. The clock is part of the value that breaks a tie, so a copy holding
+/// `Stamp::default()` itself and one without a clock still order one way, and the merge stays a join.
+fn late_field<T: Serialize + Clone>(
+    a: &T,
+    sa: &Option<Stamp>,
+    b: &T,
+    sb: &Option<Stamp>,
+) -> (T, Option<Stamp>) {
+    let clock = |s: &Option<Stamp>| s.clone().unwrap_or_default();
+    let (a, b) = ((a.clone(), sa.clone()), (b.clone(), sb.clone()));
+    field(&a, &clock(sa), &b, &clock(sb)).0
 }
 
 /// A later version's fields, which this one passes on, merged one field at a time by the convention every field here
@@ -594,12 +621,19 @@ pub(crate) mod strategies {
         )
     }
 
+    /// With any mix of the archive pair and both delete clocks, even `archived` without its clock, which only a damaged
+    /// file holds: the merge is a join whatever it is given.
     pub(crate) fn task() -> impl Strategy<Value = Task> {
         (
             (0u8..3, 0u8..3, any::<bool>(), stamp(), stamp(), stamp()),
             (stamp(), 0u8..4, stamp(), prop::option::of(0i64..4), 0u8..3),
             (stamp(), stamp(), 0u8..3, 0u8..3, prop::option::of(stamp())),
             (subtask_tags(), prop::option::weighted(0.3, extra())),
+            (
+                any::<bool>(),
+                prop::option::of(stamp()),
+                prop::option::of(stamp()),
+            ),
         )
             .prop_map(
                 |(
@@ -607,6 +641,7 @@ pub(crate) mod strategies {
                     (deleted_stamp, st, state_stamp, stopped, m),
                     (tags_stamp, active_subtask_stamp, tag, active, discarded),
                     (subtask_tags, extra),
+                    (archived, archived_stamp, restored_stamp),
                 )| Task {
                     id: format!("t{id}"),
                     name: format!("name{n}"),
@@ -638,6 +673,9 @@ pub(crate) mod strategies {
                     active_subtask: (active > 0).then(|| format!("a{active}")),
                     active_subtask_stamp,
                     subtask_tags,
+                    archived,
+                    archived_stamp,
+                    restored_stamp,
                     extra: extra.unwrap_or_default(),
                 },
             )
@@ -1109,17 +1147,259 @@ mod tests {
             prop_assert_eq!(m.created_at, a.created_at.min(b.created_at));
         }
 
+        /// The marker never clears, and the task stays gone unless a copy restored it after its latest delete.
         #[test]
         fn a_task_deleted_with_its_time_stays_gone(a in shared(), b in shared()) {
             let m = merge(&a, &b);
             for (id, t) in &m.tasks {
-                let marked = [&a, &b]
-                    .iter()
-                    .any(|s| s.tasks.get(id).is_some_and(|x| x.discarded.is_some()));
+                let copies: Vec<&Task> = [&a, &b].iter().filter_map(|s| s.tasks.get(id)).collect();
+                let marked = copies.iter().any(|x| x.discarded.is_some());
                 prop_assert_eq!(t.discarded.is_some(), marked);
-                prop_assert!(!marked || !t.is_live());
+                let latest = |f: fn(&Task) -> Option<&Stamp>| copies.iter().filter_map(|x| f(x)).max();
+                let deleted = latest(|x| x.discarded.as_ref());
+                let restored = latest(|x| x.restored_stamp.as_ref());
+                let gone = deleted.is_some_and(|d| restored.is_none_or(|r| r < d));
+                prop_assert_eq!(t.is_discarded(), gone);
+                prop_assert!(!gone || !t.is_live());
             }
         }
+
+        /// The 1.6 fields of copies of one task and what they decide, merged as a join: the archive pair whole from the
+        /// copy with its later clock, each delete clock the later of the two.
+        #[test]
+        fn archive_restore_merge_is_a_join(a in task(), b in task(), c in task()) {
+            let one = |t: Task| Task { id: "t".into(), ..t };
+            let (a, b, c) = (one(a), one(b), one(c));
+            let seen = |t: &Task| {
+                (
+                    t.archived,
+                    t.archived_stamp.clone(),
+                    t.discarded.clone(),
+                    t.restored_stamp.clone(),
+                    t.is_discarded(),
+                    t.is_live(),
+                )
+            };
+            let ab = merge_task(&a, &b);
+            prop_assert_eq!(seen(&merge_task(&a, &a)), seen(&a));
+            prop_assert_eq!(seen(&ab), seen(&merge_task(&b, &a)));
+            prop_assert_eq!(seen(&merge_task(&ab, &c)), seen(&merge_task(&a, &merge_task(&b, &c))));
+            prop_assert_eq!(seen(&merge_task(&ab, &a)), seen(&ab));
+            prop_assert_eq!(seen(&merge_task(&ab, &b)), seen(&ab));
+
+            let pair = |t: &Task| (t.archived, t.archived_stamp.clone());
+            prop_assert!(pair(&ab) == pair(&a) || pair(&ab) == pair(&b));
+            let clock = |t: &Task| t.archived_stamp.clone().unwrap_or_default();
+            if clock(&a) != clock(&b) {
+                prop_assert_eq!(pair(&ab), pair(if clock(&a) > clock(&b) { &a } else { &b }));
+            }
+            let later = |x: &Option<Stamp>, y: &Option<Stamp>| x.clone().max(y.clone());
+            let deleted = later(&a.discarded, &b.discarded);
+            let restored = later(&a.restored_stamp, &b.restored_stamp);
+            prop_assert_eq!(&ab.discarded, &deleted);
+            prop_assert_eq!(&ab.restored_stamp, &restored);
+            prop_assert_eq!(ab.is_discarded(), deleted.is_some_and(|d| restored.is_none_or(|r| r < d)));
+            prop_assert!(!ab.is_discarded() || !ab.is_live());
+        }
+
+        /// 1.4 and 1.5 keep the 1.6 fields in `extra` and merge them by `merge_extra`, and come to what this version
+        /// does, for copies as 1.6 writes them, with the clocks of real edits. Only one clock on two values could tell
+        /// the two apart, and no device writes that: each edit of the pair moves its clock past the one it replaces.
+        #[test]
+        fn an_old_build_merges_the_new_fields_as_this_one_does(x in late_fields(), y in late_fields()) {
+            prop_assume!(x.1.is_none() || x.1 != y.1 || x.0 == y.0);
+            let with = |(archived, archived_stamp, restored_stamp)| Task {
+                archived,
+                archived_stamp,
+                restored_stamp,
+                ..plain_task()
+            };
+            let (x, y) = (with(x), with(y));
+            let (ex, ey) = (kept_by_an_old_build(&x), kept_by_an_old_build(&y));
+            prop_assert_eq!(merge_extra(&ex, &ey), kept_by_an_old_build(&merge_task(&x, &y)));
+            prop_assert_eq!(read_back(merge_extra(&ex, &ey)), merge_task(&x, &y));
+        }
+    }
+
+    /// A clock of a real edit, `secs` into 2027, by device `by`.
+    fn edit_at(secs: i64, by: &str) -> Stamp {
+        Stamp {
+            at: Ts(1_800_000_000 + secs),
+            by: by.into(),
+        }
+    }
+
+    /// A stopped task, never archived, deleted or restored, every clock at the first edit.
+    fn plain_task() -> Task {
+        Task {
+            id: "t".into(),
+            name: "T".into(),
+            name_stamp: edit_at(0, "a"),
+            project_id: "p".into(),
+            project_stamp: edit_at(0, "a"),
+            description: Value::Null,
+            description_stamp: edit_at(0, "a"),
+            deleted: false,
+            deleted_stamp: edit_at(0, "a"),
+            discarded: None,
+            continued_from: None,
+            created_at: Ts(1_800_000_000),
+            state: TaskState::Stopped,
+            pause_reason: None,
+            state_stamp: edit_at(0, "a"),
+            stopped_at: Some(Ts(1_800_000_000)),
+            tags: Vec::new(),
+            tags_stamp: edit_at(0, "a"),
+            active_subtask: None,
+            active_subtask_stamp: edit_at(0, "a"),
+            subtask_tags: BTreeMap::new(),
+            archived: false,
+            archived_stamp: None,
+            restored_stamp: None,
+            extra: Extra::new(),
+        }
+    }
+
+    /// The 1.6 fields as 1.6 writes them: `archived` only with its clock, every clock a real edit's.
+    fn late_fields() -> impl Strategy<Value = (bool, Option<Stamp>, Option<Stamp>)> {
+        let clock =
+            (0i64..4, prop::sample::select(vec!["a", "b"])).prop_map(|(s, by)| edit_at(s, by));
+        (
+            any::<bool>(),
+            prop::option::of(clock.clone()),
+            prop::option::of(clock),
+        )
+            .prop_map(|(archived, stamp, restored)| (archived && stamp.is_some(), stamp, restored))
+    }
+
+    /// What 1.4 and 1.5 keep of a task this version wrote: the keys they don't know, in `extra`.
+    fn kept_by_an_old_build(t: &Task) -> Extra {
+        let Value::Object(fields) = serde_json::to_value(t).unwrap() else {
+            unreachable!("a task is written as an object")
+        };
+        fields
+            .into_iter()
+            .filter(|(k, _)| matches!(k.as_str(), "archived" | "archivedStamp" | "restoredStamp"))
+            .collect()
+    }
+
+    /// `plain_task` with the keys an old build wrote back, as this version reads it.
+    fn read_back(kept: Extra) -> Task {
+        let mut v = serde_json::to_value(plain_task()).unwrap();
+        for (k, value) in kept {
+            v[k] = value;
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// Restored after its delete, a task is back whichever copy merges into which, even with a copy that never saw the
+    /// delete. Deleted again after that, or by a device whose delete is later than the restore, it is gone again.
+    #[test]
+    fn restore_after_discard_then_rediscard() {
+        let base = plain_task();
+        let deleted = Task {
+            deleted: true,
+            deleted_stamp: edit_at(2, "a"),
+            discarded: Some(edit_at(2, "a")),
+            ..base.clone()
+        };
+        // As a restore writes it, on another device: its clock past the delete, `deleted` cleared at the same moment.
+        let restored = Task {
+            deleted: false,
+            deleted_stamp: edit_at(3, "b"),
+            restored_stamp: Some(edit_at(3, "b")),
+            ..deleted.clone()
+        };
+        assert!(!deleted.is_live() && deleted.is_discarded());
+        assert!(restored.is_live() && !restored.is_discarded());
+        for (x, y) in [(&deleted, &restored), (&base, &restored)] {
+            for m in [merge_task(x, y), merge_task(y, x)] {
+                assert!(m.is_live() && !m.is_discarded(), "{m:?}");
+                assert_eq!(m.discarded, Some(edit_at(2, "a")), "the marker stays");
+                assert_eq!(m.restored_stamp, Some(edit_at(3, "b")));
+            }
+        }
+        // Deleted again where the restore arrived: a later marker, the restore kept beside it.
+        let again = Task {
+            deleted: true,
+            deleted_stamp: edit_at(4, "a"),
+            discarded: Some(edit_at(4, "a")),
+            ..restored.clone()
+        };
+        // Deleted on a device that saw neither the first delete nor the restore, later than the restore.
+        let elsewhere = Task {
+            deleted: true,
+            deleted_stamp: edit_at(5, "c"),
+            discarded: Some(edit_at(5, "c")),
+            ..base.clone()
+        };
+        for gone in [&again, &elsewhere] {
+            for other in [&base, &deleted, &restored] {
+                for m in [merge_task(gone, other), merge_task(other, gone)] {
+                    assert!(!m.is_live() && m.is_discarded(), "{m:?}");
+                }
+            }
+            let one = merge_task(&merge_task(&deleted, &restored), gone);
+            let two = merge_task(gone, &merge_task(&restored, &deleted));
+            assert_eq!(one, two);
+            assert!(!one.is_live());
+        }
+    }
+
+    /// 1.4 and 1.5 merge the 1.6 fields as `merge_extra` merges any later version's: `archived` and `archivedStamp` as
+    /// one pair by that clock, `restoredStamp` as a clock alone. The later clock wins in either order, an unarchive's
+    /// too, and what they write back reads here as this version's own merge.
+    #[test]
+    fn old_build_merges_archive_pair_by_clock() {
+        let base = plain_task();
+        let with = |archived, archived_stamp, restored_stamp| Task {
+            archived,
+            archived_stamp,
+            restored_stamp,
+            ..base.clone()
+        };
+        let archived = with(true, Some(edit_at(1, "a")), None);
+        let unarchived = with(false, Some(edit_at(2, "b")), None);
+        let rearchived = with(true, Some(edit_at(3, "a")), None);
+        let restored = with(false, None, Some(edit_at(1, "a")));
+        let restored_later = with(false, None, Some(edit_at(2, "b")));
+        assert!(kept_by_an_old_build(&base).is_empty());
+        assert_eq!(
+            kept_by_an_old_build(&unarchived),
+            Extra::from([(
+                "archivedStamp".to_owned(),
+                json!({"at": "2027-01-15T08:00:02Z", "by": "b"})
+            )]),
+            "an unarchive is its clock alone"
+        );
+        for (x, y, later) in [
+            (&archived, &unarchived, &unarchived),
+            (&unarchived, &rearchived, &rearchived),
+            (&base, &archived, &archived),
+            (&base, &unarchived, &unarchived),
+            (&restored, &restored_later, &restored_later),
+            (&base, &restored, &restored),
+        ] {
+            let (ex, ey) = (kept_by_an_old_build(x), kept_by_an_old_build(y));
+            assert_eq!(merge_extra(&ex, &ey), kept_by_an_old_build(later));
+            assert_eq!(merge_extra(&ey, &ex), kept_by_an_old_build(later));
+            assert_eq!(merge_task(x, y), *later);
+            assert_eq!(merge_task(y, x), *later);
+        }
+        // Each group by its own clock: the archive from one copy, the restore from the other.
+        let both = with(true, Some(edit_at(4, "c")), Some(edit_at(1, "a")));
+        let unarchived_restored = with(false, Some(edit_at(2, "b")), Some(edit_at(3, "b")));
+        let old = merge_extra(
+            &kept_by_an_old_build(&unarchived_restored),
+            &kept_by_an_old_build(&both),
+        );
+        let new = merge_task(&both, &unarchived_restored);
+        assert_eq!(
+            new,
+            with(true, Some(edit_at(4, "c")), Some(edit_at(3, "b")))
+        );
+        assert_eq!(old, kept_by_an_old_build(&new));
+        assert_eq!(read_back(old), new);
     }
 
     /// One task with an entry for subtask s1, and one segment, each carrying these fields as a later version writes
@@ -1297,6 +1577,9 @@ mod tests {
             active_subtask: None,
             active_subtask_stamp: Default::default(),
             subtask_tags: BTreeMap::new(),
+            archived: false,
+            archived_stamp: None,
+            restored_stamp: None,
             extra: Extra::new(),
         };
         let later = Task {
@@ -1347,6 +1630,9 @@ mod tests {
             active_subtask: None,
             active_subtask_stamp: Default::default(),
             subtask_tags: BTreeMap::new(),
+            archived: false,
+            archived_stamp: None,
+            restored_stamp: None,
             extra: Extra::new(),
         };
         let mut on_a = base.clone();
@@ -1389,6 +1675,9 @@ mod tests {
             active_subtask: None,
             active_subtask_stamp: Default::default(),
             subtask_tags: BTreeMap::new(),
+            archived: false,
+            archived_stamp: None,
+            restored_stamp: None,
             extra: Extra::new(),
         };
         // Every clock of the other copy is later, and its build may not even know of the marker.
@@ -1785,6 +2074,9 @@ mod tests {
             active_subtask: None,
             active_subtask_stamp: stamp.clone(),
             subtask_tags: BTreeMap::new(),
+            archived: false,
+            archived_stamp: None,
+            restored_stamp: None,
             extra: Extra::new(),
         };
         let mut old = Shared::default();

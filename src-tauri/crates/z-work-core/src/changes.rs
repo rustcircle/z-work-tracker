@@ -209,9 +209,7 @@ fn changes(prev: &Shared, cur: &Shared) -> Vec<String> {
         &mut out,
     );
     describe(
-        tally(&prev.tasks, &cur.tasks, |t| {
-            t.deleted || t.discarded.is_some()
-        }),
+        tally(&prev.tasks, &cur.tasks, |t| t.deleted || t.is_discarded()),
         "task",
         "tasks",
         &mut out,
@@ -358,6 +356,11 @@ fn task_name<'a>(e: &AuditEntry, data: &'a Shared) -> Option<&'a str> {
     data.tasks.get(task).map(|t| t.name.as_str())
 }
 
+/// ` "Client review"`, to follow a noun, or nothing when the name is unknown.
+fn named(name: Option<&str>) -> String {
+    name.map_or_else(String::new, |n| format!(" \"{n}\""))
+}
+
 /// "markBillable" as "mark billable".
 fn words(action: &str) -> String {
     let mut out = String::new();
@@ -418,10 +421,40 @@ fn phrase(e: &AuditEntry, cur: &Shared, prev: &Shared) -> String {
         ("pause", "unmarkBillable") => format!("took back a billable pause{on}"),
         ("summary", "create") => format!("created the billing summary {}", reference()),
         ("summary", "void") => format!("voided the billing summary {}", reference()),
-        ("task", "delete") => {
-            let name = e.before.get("name").and_then(Value::as_str).or(task);
-            let named = name.map_or_else(String::new, |n| format!(" \"{n}\""));
-            format!("deleted the task{named} with all its time")
+        ("task", "delete") => format!(
+            "deleted the task{} with all its time",
+            named(e.before.get("name").and_then(Value::as_str).or(task))
+        ),
+        // A whole "Archive old tasks" run: one entry, with no task of its own.
+        ("task", "archive") if e.entity_id.is_empty() => {
+            let tasks = e
+                .after
+                .get("count")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .map_or_else(|| "tasks".to_owned(), |n| counted(n, "task", "tasks"));
+            match e
+                .after
+                .get("archivedBefore")
+                .and_then(Value::as_str)
+                .and_then(Ts::parse)
+            {
+                Some(before) => {
+                    format!("archived {tasks} last worked before {}", moment(before, at))
+                }
+                None => format!("archived {tasks}"),
+            }
+        }
+        ("task", "archive") => format!("archived the task{}", named(task)),
+        ("task", "unarchive") => format!("unarchived the task{}", named(task)),
+        // What `delete_task` wrote as its `before`, now the `after`.
+        ("task", "restore") => {
+            let name = named(e.after.get("name").and_then(Value::as_str).or(task));
+            if e.after.get("state").and_then(Value::as_str) == Some("draft") {
+                format!("brought back the deleted draft{name}")
+            } else {
+                format!("brought back the deleted task{name} with all its time")
+            }
         }
         ("task", "requestPause") => format!("asked for a pause{on}"),
         ("task", "pausedByRequest") => format!("paused{on} because another computer asked"),
@@ -624,6 +657,9 @@ mod tests {
             active_subtask: None,
             active_subtask_stamp: stamp(),
             subtask_tags: BTreeMap::new(),
+            archived: false,
+            archived_stamp: None,
+            restored_stamp: None,
             extra: Extra::new(),
         }
     }
@@ -803,6 +839,40 @@ mod tests {
         assert_eq!(record.changes, Some(vec!["1 task changed".to_owned()]));
     }
 
+    /// A task deleted with its time is removed. Restored, it is changed, as an edit of it would be, and an edit while it
+    /// stays deleted is nothing to report.
+    #[test]
+    fn a_task_restored_after_its_delete_counts_as_changed() {
+        let prev = before();
+        let later = |secs| Stamp {
+            at: at("12:00").later(secs),
+            by: ME.into(),
+        };
+        let mut gone = prev.clone();
+        let t = gone.tasks.get_mut("t2").unwrap();
+        t.deleted = true;
+        t.deleted_stamp = later(1);
+        t.discarded = Some(later(1));
+        let mut restored = gone.clone();
+        let t = restored.tasks.get_mut("t2").unwrap();
+        t.deleted = false;
+        t.deleted_stamp = later(2);
+        t.restored_stamp = Some(later(2));
+        let mut renamed = gone.clone();
+        renamed.tasks.get_mut("t2").unwrap().name = "Planning 2".into();
+        for (from, to, change) in [
+            (&prev, &gone, "1 task removed"),
+            (&gone, &restored, "1 task changed"),
+            (&restored, &gone, "1 task removed"),
+        ] {
+            assert_eq!(diff(Some(from), to, &names()).changes.unwrap(), [change]);
+        }
+        assert_eq!(
+            diff(Some(&gone), &renamed, &names()).changes,
+            Some(Vec::new())
+        );
+    }
+
     #[test]
     fn records_gone_after_a_restore_count_as_removed_and_a_voided_one_too() {
         let prev = before();
@@ -831,5 +901,104 @@ mod tests {
         assert_eq!(count_text(2_391), "2,391");
         assert_eq!(count_text(1_000_000), "1,000,000");
         assert_eq!(count_text(999), "999");
+    }
+
+    /// What the audit lines of a record say about what `cur` gained over `prev`.
+    fn done(prev: &Shared, cur: &Shared) -> Vec<String> {
+        diff(Some(prev), cur, &names())
+            .audit
+            .into_iter()
+            .map(|l| l.what)
+            .collect()
+    }
+
+    /// A task archived and put back, deleted with its time and brought back, and a draft brought back, each read as
+    /// done and by name, from the entries the commands write.
+    #[test]
+    fn a_task_archived_unarchived_and_restored_reads_as_done() {
+        let mut prev = before();
+        let mut draft = task("t3", "Idea");
+        draft.state = TaskState::Draft;
+        prev.tasks.insert("t3".into(), draft);
+        let mut cur = prev.clone();
+        let ctx = |hm: &str| Ctx::at(at(hm), ME);
+        cur.set_task_archived(&ctx("13:00"), "t1", true).unwrap();
+        cur.set_task_archived(&ctx("13:01"), "t1", false).unwrap();
+        cur.delete_task(&ctx("13:02"), "t2").unwrap();
+        cur.restore_task(&ctx("13:03"), "t2").unwrap();
+        cur.delete_draft(&ctx("13:04"), "t3").unwrap();
+        cur.restore_task(&ctx("13:05"), "t3").unwrap();
+        assert_eq!(
+            done(&prev, &cur),
+            [
+                "archived the task \"Client review\"",
+                "unarchived the task \"Client review\"",
+                "deleted the task \"Planning\" with all its time",
+                "brought back the deleted task \"Planning\" with all its time",
+                "brought back the deleted draft \"Idea\"",
+            ]
+        );
+        let text = diff(Some(&prev), &cur, &names()).text(&header("auto", Some(at("12:25"))));
+        assert!(
+            text.contains("13:00  DESKTOP  archived the task \"Client review\"\n"),
+            "{text}"
+        );
+    }
+
+    /// A whole "Archive old tasks" run is one entry: how many tasks it took, and the instant their last work lies
+    /// before, in UTC like the rest of the record. That instant starts the day picked in the user's zone, so in UTC it
+    /// can fall on the evening before.
+    #[test]
+    fn a_bulk_archive_says_how_many_tasks_it_took_and_before_when() {
+        let stop = |t: &mut Task, when: &str| {
+            t.state = TaskState::Stopped;
+            t.stopped_at = Ts::parse(when);
+        };
+        let end_of = |s: &Segment| s.end.unwrap_or(s.start);
+        let mut prev = before();
+        stop(prev.tasks.get_mut("t2").unwrap(), "2026-09-15T12:00:00Z");
+
+        let mut one = prev.clone();
+        let cutoff = Ts::parse("2026-09-30T22:00:00Z").unwrap();
+        assert_eq!(
+            one.archive_tasks_before(&Ctx::at(at("13:00"), ME), cutoff, &end_of),
+            1
+        );
+        assert_eq!(
+            done(&prev, &one),
+            ["archived 1 task last worked before 30 Sep 22:00"]
+        );
+
+        let mut older = prev.clone();
+        for i in 0..1_200 {
+            let id = format!("old-{i:04}");
+            let mut t = task(&id, "Old");
+            stop(&mut t, "2025-11-14T17:00:00Z");
+            older.tasks.insert(id, t);
+        }
+        let mut many = older.clone();
+        let cutoff = Ts::parse("2025-12-01T00:00:00Z").unwrap();
+        assert_eq!(
+            many.archive_tasks_before(&Ctx::at(at("13:00"), ME), cutoff, &end_of),
+            1_200
+        );
+        assert_eq!(
+            done(&older, &many),
+            ["archived 1,200 tasks last worked before 1 Dec 2025 00:00"]
+        );
+
+        // Without its count and instant, the entry still reads as what it was.
+        let mut bare = prev.clone();
+        let nothing = Value::Null;
+        bare.audit(
+            &Ctx::at(at("13:00"), ME),
+            "task",
+            "",
+            "archive",
+            "",
+            nothing.clone(),
+            nothing,
+        );
+        assert_eq!(done(&prev, &bare), ["archived tasks"]);
     }
 }

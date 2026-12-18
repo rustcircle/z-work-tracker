@@ -10,13 +10,13 @@ import { expectClean, watch, type Violations } from './support';
 // e2e build against the IPC mock. They are made on purpose, not by the normal run: the whole file is skipped unless
 // ZWT_STORE_SHOTS is set, so it never touches the owner's folder from a plain `pnpm exec playwright test`.
 //   ZWT_STORE_SHOTS=1 pnpm exec playwright test e2e/store-shots.spec.ts
-// writes them to ~/msix-build/store-listing-screenshots-1.5.0/, or to ZWT_STORE_SHOTS_DIR when that is set. A folder of an earlier
+// writes them to ~/msix-build/store-listing-screenshots-1.6.0/, or to ZWT_STORE_SHOTS_DIR when that is set. A folder of an earlier
 // version is never named here, so it is never overwritten.
 //   web developer   01 Timeline, 02 subtask tags, 03 Share of time by tag, 04 Billing
 //   software engineer   05 Timeline with both zones, 06 Analysis, 07 Projects
 //   data scientist  08 Share of time by subtask, 09 Goals and money, 10 Export (the PDF timesheet)
 const ENABLED = Boolean(process.env.ZWT_STORE_SHOTS);
-const OUT = process.env.ZWT_STORE_SHOTS_DIR ?? path.join(homedir(), 'msix-build', 'store-listing-screenshots-1.5.0');
+const OUT = process.env.ZWT_STORE_SHOTS_DIR ?? path.join(homedir(), 'msix-build', 'store-listing-screenshots-1.6.0');
 
 // The moment the three stores stand at, as in storeSeed.ts (the page checks that the mock agrees): Friday 6 November 2026.
 const STORE_NOW = '2026-11-06T16:40:00Z';

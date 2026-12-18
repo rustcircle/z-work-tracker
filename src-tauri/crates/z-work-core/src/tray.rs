@@ -189,11 +189,12 @@ fn idle_state(file: &LocalFile) -> TrayState {
             *last = (*last).max(end);
         }
     }
+    // An archived task can't be resumed until it is unarchived, so it is never the one offered.
     let latest_paused = file
         .data
         .tasks
         .values()
-        .filter(|t| t.is_live() && t.state == TaskState::Paused)
+        .filter(|t| t.is_live() && t.state == TaskState::Paused && !t.archived)
         .filter(|t| {
             file.data
                 .projects
@@ -427,6 +428,50 @@ mod tests {
         assert_eq!(st.action, Some(TrayAction::Resume));
         assert_eq!(st.task_id.as_deref(), Some(t.as_str()));
         assert_eq!(st.tooltip, "No task running");
+    }
+
+    #[test]
+    fn archived_paused_task_is_not_the_tray_resume_target() {
+        let utc = parse_zone("UTC").unwrap();
+        let (mut f, t) = file();
+        let p = f.data.tasks[&t].project_id.clone();
+        let earlier = f
+            .data
+            .create_task(&ctx("2026-01-01T08:00:00Z"), &task_input("Earlier", &p))
+            .unwrap();
+        f.data
+            .start(&ctx("2026-01-01T08:00:00Z"), &earlier)
+            .unwrap();
+        f.data
+            .pause(&ctx("2026-01-01T08:30:00Z"), &earlier)
+            .unwrap();
+        f.data.start(&ctx("2026-01-01T09:00:00Z"), &t).unwrap();
+        f.data.pause(&ctx("2026-01-01T09:30:00Z"), &t).unwrap();
+        let now = Ts::parse("2026-01-01T10:00:00Z").unwrap();
+        let st = tray_state(&f, now, utc);
+        assert_eq!(
+            (st.action, st.task_id.as_deref()),
+            (Some(TrayAction::Resume), Some(t.as_str()))
+        );
+
+        // The latest paused task is archived: the tray offers the one paused before it.
+        f.data
+            .set_task_archived(&ctx("2026-01-01T09:45:00Z"), &t, true)
+            .unwrap();
+        let st = tray_state(&f, now, utc);
+        assert_eq!(
+            (st.action, st.task_id.as_deref()),
+            (Some(TrayAction::Resume), Some(earlier.as_str()))
+        );
+        assert_eq!(st.status_line, "Paused: Earlier");
+
+        // With that one archived too, no Resume at all.
+        f.data
+            .set_task_archived(&ctx("2026-01-01T09:46:00Z"), &earlier, true)
+            .unwrap();
+        let st = tray_state(&f, now, utc);
+        assert_eq!((st.action, st.task_id), (None, None));
+        assert_eq!(st.status_line, "No task running");
     }
 
     #[test]

@@ -123,10 +123,14 @@ test.describe('the project editor', () => {
     await expect(ask).toContainText('Past earnings change, except what is on billing summaries');
     await ask.getByRole('button', { name: 'Cancel' }).click();
     expect(await callsOf(page, 'delete_rate_version')).toEqual([]);
-    // The older version ends where this one starts, and the question says so.
+    // The earliest version also prices the time before it, so taking it away hands all that time to the next version, up to the day
+    // that one starts, and the question says so. It has no price before it to fall back on, so it must not say it does.
     await form.getByRole('button', { name: 'Remove the price from 2026-01-01' }).click();
-    await expect(page.getByRole('dialog', { name: 'Remove this price?' })).toContainText('until Mon 9 Mar 2026');
-    await page.getByRole('dialog', { name: 'Remove this price?' }).getByRole('button', { name: 'Cancel' }).click();
+    const earliest = page.getByRole('dialog', { name: 'Remove this price?' });
+    await expect(earliest).toContainText('Until Mon 9 Mar 2026, earnings use the price from Mon 9 Mar 2026, which then also covers the time before it. From Mon 9 Mar 2026 on they stay as they are.');
+    await expect(earliest).toContainText('Past earnings change, except what is on billing summaries, which keep their amounts.');
+    await expect(earliest).not.toContainText('the price before it');
+    await earliest.getByRole('button', { name: 'Cancel' }).click();
 
     await form.getByRole('button', { name: 'Remove the price from 2026-03-09' }).click();
     await page.getByRole('dialog', { name: 'Remove this price?' }).getByRole('button', { name: 'Remove price' }).click();

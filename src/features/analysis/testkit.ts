@@ -18,7 +18,7 @@ export interface Spec {
   now: string;
   zone?: string;
   projects?: Partial<Project>[] & { id: string }[];
-  tasks?: { id: string; projectId: string; name?: string; state?: TaskState; stoppedAt?: string | null; tags?: string[]; /** The items of the task's list, which time can be logged on (a segment's `subtaskId`). `tags` is what the item shows: its own tags, or null (the default) for "Same as task". */ subtasks?: { id: string; text: string; tags?: string[] | null }[] }[];
+  tasks?: { id: string; projectId: string; name?: string; state?: TaskState; stoppedAt?: string | null; /** When the task was made, and when it was last active, which the task list is in the order of; both the start of 2026 if left out (`lastActiveAt` is `createdAt` if only that is given). */ createdAt?: string; lastActiveAt?: string; tags?: string[]; /** The items of the task's list, which time can be logged on (a segment's `subtaskId`). `tags` is what the item shows: its own tags, or null (the default) for "Same as task". */ subtasks?: { id: string; text: string; tags?: string[] | null }[] }[];
   /**
    * [taskId, start, end | null] with ISO UTC times. An optional fourth element makes it a piece:
    * its kind (a missing kind is work), the recorded segment it came from, and its subtask.
@@ -63,7 +63,8 @@ export function mkSnapshot(spec: Spec): Snapshot {
         description: null,
         state: t.state ?? 'stopped',
         pauseReason: null,
-        createdAt: '2026-01-01T00:00:00Z',
+        createdAt: t.createdAt ?? '2026-01-01T00:00:00Z',
+        lastActiveAt: t.lastActiveAt ?? t.createdAt ?? '2026-01-01T00:00:00Z',
         stoppedAt: t.stoppedAt ?? null,
         runningElsewhere: null,
         continuedFrom: null,
@@ -71,6 +72,7 @@ export function mkSnapshot(spec: Spec): Snapshot {
         subtasks: (t.subtasks ?? []).map((i) => ({ id: i.id, text: i.text, checked: false, secs: 0, tags: i.tags ?? null })),
       }),
     ),
+    recentlyDeleted: [],
     segments: (spec.segs ?? []).map(([taskId, start, end, o]): Segment => {
       n += 1;
       const piece: Segment = { id: `s${n}`, taskId, deviceId: o?.kind === 'billablePause' ? '' : 'dev', start, end, provisionalEnd: null };

@@ -1,0 +1,11 @@
+/* Archived tasks: the section at the bottom of the task list, its toggle and the "Archive old tasks..." action, an archived card, and the dialog's day. Theme tokens only. */
+.rail-archive-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; }
+.rail-archive-head .rail-group-title { margin: 0 2px; }
+.rail-archive-toggle { display: inline-flex; align-items: center; gap: 6px; padding: 3px 6px; margin: 0 -6px; border: 0; border-radius: var(--radius-sm); background: none; color: inherit; font: inherit; letter-spacing: inherit; text-transform: inherit; cursor: pointer; }
+.rail-archive-toggle:hover { background: var(--hover); color: var(--text); }
+.rail-archive-toggle:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.rail-archive .task-list { margin-top: 6px; }
+/* An archived card reads as put away: the same card, with a dashed edge instead of the state's solid one. */
+.task-archived { border-left-style: dashed; }
+.field .archive-day { width: 11rem; max-width: 100%; }
+.archive-count { font-weight: 600; }

@@ -6,6 +6,7 @@ import type {
   PatchReply,
   TaskExpected,
   AfterDraftTime,
+  ArchiveBeforeResult,
   AuditEntry,
   AutostartInfo,
   BackupInfo,
@@ -59,8 +60,21 @@ export const api = {
   /** Edits only the fields given, and with `expected` only those still holding what the editor showed, so an autosave never replaces another device's newer edit. */
   patchTask: (id: string, patch: TaskPatch, expected?: TaskExpected) => invoke<PatchReply>('patch_task', expected ? { id, patch, expected } : { id, patch }),
   deleteDraft: (id: string) => invoke<Snapshot>('delete_draft', { id }),
-  /** Deletes a task of any state with everything logged on it, for good. The backend refuses with a `conflict` while the task runs on any device or its time is on a live billing summary. */
+  /** Deletes a task of any state with everything logged on it. `restoreTask` brings it back for 32 days (`Snapshot.recentlyDeleted`), and after that only a backup does. The backend refuses with a `conflict` while the task runs on any device or its time is on a live billing summary. */
   deleteTask: (id: string) => invoke<Snapshot>('delete_task', { id }),
+  /**
+   * Archives a task by hand, or with `archived: false` puts it back. An archived task stays in the snapshot and counts everywhere, but can't be
+   * started, resumed or continued. The backend refuses with a `conflict` for a draft (any `archived`) and for a running task (to archive it); setting
+   * what the task already is changes nothing.
+   */
+  setTaskArchived: (id: string, archived: boolean) => invoke<Snapshot>('set_task_archived', { id, archived }),
+  /**
+   * Archives every stopped task that was last worked before `before`: an ISO instant, the local midnight of the day the user chose, which the
+   * page works out. `count` is how many it archived, none when nothing qualified.
+   */
+  archiveTasksBefore: (before: string) => invoke<ArchiveBeforeResult>('archive_tasks_before', { before }),
+  /** Brings back a task deleted in the last 32 days (`Snapshot.recentlyDeleted`), with everything logged on it. The backend refuses with a `conflict` for any other task. */
+  restoreTask: (id: string) => invoke<Snapshot>('restore_task', { id }),
   startTask: (id: string) => invoke<TransitionResult>('start_task', { id }),
   resumeTask: (id: string) => invoke<TransitionResult>('resume_task', { id }),
   pauseTask: (id: string) => invoke<Snapshot>('pause_task', { id }),

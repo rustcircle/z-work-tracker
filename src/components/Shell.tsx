@@ -193,14 +193,15 @@ function ShellBody() {
     performance.mark('z-first-render');
   }, []);
 
-  // The tray's Resume on a cold launch: open the form for a new linked task and start nothing.
+  // The tray's Resume on a cold launch: open the form for a new linked task and start nothing. An archived task is put away, so it is never offered:
+  // the backend would refuse a task that continues it (`this task is archived; unarchive it first`).
   const tasksRef = useRef(snapshot.tasks);
   useEffect(() => {
     tasksRef.current = snapshot.tasks;
   });
   useEffect(() => {
     const unlisten = events.onColdResume((taskId) => {
-      if (tasksRef.current.some((t) => t.id === taskId && t.state === 'paused')) setContinueTaskId(taskId);
+      if (tasksRef.current.some((t) => t.id === taskId && t.state === 'paused' && !t.archived)) setContinueTaskId(taskId);
     });
     return () => void unlisten.then((f) => f()).catch(() => undefined);
   }, []);

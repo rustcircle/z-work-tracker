@@ -87,6 +87,12 @@ export interface Controls {
 const on: Control = { enabled: true, why: null };
 const off = (why: string): Control => ({ enabled: false, why });
 
+/**
+ * Why an archived task can't be started or resumed, in the card's words. The backend refuses it first of all, whatever the state, with
+ * `this task is archived; unarchive it first`, and a continuation of it the same way.
+ */
+export const ARCHIVED_WHY = 'This task is archived. Unarchive it first.';
+
 /** Exactly one of the four buttons set is live per state, as the spec lays out. */
 export function controlsFor(
   task: Task,
@@ -95,12 +101,14 @@ export function controlsFor(
   tags: readonly Pick<Tag, 'id' | 'deleted'>[] = [],
 ): Controls {
   const projectBlock = !project ? 'This task has no project.' : project.archived ? `Project "${project.name}" is archived. Restore it first.` : null;
+  const archivedBlock = task.archived ? ARCHIVED_WHY : null;
   const wrongState = (needs: string) => off(`Only available when the task is ${needs}.`);
   switch (task.state) {
     case 'draft': {
       const missing = coldMissing(task, launch, tags);
       const coldBlock = missing.length > 0 ? `The first start after launch needs ${missing.join(', ')}. Edit the task to add ${missing.length > 1 || missing[0] === 'tags' ? 'them' : 'it'}.` : null;
-      return { start: projectBlock ? off(projectBlock) : coldBlock ? off(coldBlock) : on, pause: wrongState('running'), resume: wrongState('paused'), stop: off('Start the task first.') };
+      const startBlock = archivedBlock ?? projectBlock ?? coldBlock;
+      return { start: startBlock ? off(startBlock) : on, pause: wrongState('running'), resume: wrongState('paused'), stop: off('Start the task first.') };
     }
     case 'running':
       if (task.runningElsewhere) {
@@ -108,12 +116,21 @@ export function controlsFor(
       }
       return { start: wrongState('a draft'), pause: on, resume: wrongState('paused'), stop: on };
     case 'paused':
-      // Cold: Resume opens a form for a new linked task, so the old project does not matter.
-      return { start: wrongState('a draft'), pause: wrongState('running'), resume: !launch.warm ? on : projectBlock ? off(projectBlock) : on, stop: on };
+      // Cold: Resume opens a form for a new linked task, so the old project does not matter. An archived task is put away, so neither way is open to it.
+      return { start: wrongState('a draft'), pause: wrongState('running'), resume: archivedBlock ? off(archivedBlock) : !launch.warm ? on : projectBlock ? off(projectBlock) : on, stop: on };
     case 'stopped':
       return { start: off('This task is finished.'), pause: off('This task is finished.'), resume: off('This task is finished.'), stop: off('This task is finished.') };
   }
 }
+
+/** A task that can be archived: stopped or paused, and not archived already. A draft is deleted instead, and a running task is paused or stopped first. */
+export const canArchive = (task: Pick<Task, 'state' | 'archived'>): boolean => !task.archived && (task.state === 'stopped' || task.state === 'paused');
+
+/**
+ * A task the rail keeps under "Archived" instead of in its list: archived, and stopped or paused. An archived task that is running (another
+ * computer started it after this one archived it) stays in view with its timer, and a draft never is archived.
+ */
+export const inArchiveSection = (task: Pick<Task, 'state' | 'archived'>): boolean => task.archived && (task.state === 'stopped' || task.state === 'paused');
 
 export function pauseReasonText(reason: PauseReason | null, tasks: ReadonlyMap<string, Task>): string | null {
   if (!reason) return null;

@@ -92,28 +92,33 @@ export class RateBook {
     }
   }
 
-  /** The version in force at `sec`, or null when the project has no rate yet. */
+  /**
+   * The version in force at `sec`, or null when the project has no rate. The earliest version also covers the time
+   * before it (billing.rs `split_by_rate`): a project's first price prices all its time, also time logged before it was set.
+   */
   at(projectId: string, sec: number): { rateCents: number | null; currency: Currency | null } {
     const list = this.byProject.get(projectId);
-    if (list) {
+    if (list && list.length > 0) {
+      const t = Math.max(sec, (list[0] as CompiledRate).from);
       for (let i = list.length - 1; i >= 0; i -= 1) {
         const r = list[i] as CompiledRate;
-        if (r.from <= sec) return r.rateCents === null ? { rateCents: null, currency: null } : { rateCents: r.rateCents, currency: r.currency };
+        if (r.from <= t) return r.rateCents === null ? { rateCents: null, currency: null } : { rateCents: r.rateCents, currency: r.currency };
       }
     }
     return { rateCents: null, currency: null };
   }
 
-  /** Slices `[start, end)` at rate changes. */
+  /** Slices `[start, end)` at rate changes: the start of every version but the earliest, which also covers the time before it. */
   split(projectId: string, start: number, end: number): RatePiece[] {
     const list = this.byProject.get(projectId) ?? [];
+    const first = list[0]?.from;
     const out: RatePiece[] = [];
     let cur = start;
     for (;;) {
       const v = this.at(projectId, cur);
       let next = end;
       for (const r of list) {
-        if (r.from > cur) {
+        if (r.from > cur && r.from !== first) {
           next = Math.min(r.from, end);
           break;
         }

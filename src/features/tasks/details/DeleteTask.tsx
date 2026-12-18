@@ -20,6 +20,7 @@ import { useToast } from '../../../components/Toasts';
 import { Button, Modal } from '../../../components/ui';
 import { api } from '../../../lib/api';
 import type { Task } from '../../../lib/types';
+import { RESTORE_WINDOW_DAYS } from '../../settings/RecentlyDeletedSection';
 import { useSelection } from '../../timeline/selection';
 import { useEditStore } from '../editStore';
 import { attempt, sentence } from './attempt';
@@ -35,6 +36,9 @@ type Step = 'review' | 'confirm';
 
 /** Said in both dialogs, so that a person at a keyboard knows why nothing happens. */
 const CLICK_ONLY = 'Only a click or a tap goes on here. Enter and Space do nothing, and Esc keeps the task.';
+
+/** Said in both dialogs: where a deleted task comes back from, and for how long. The backend restores a task for as long as that section lists it. */
+const RESTORE_FROM = `Settings > Recently deleted for ${RESTORE_WINDOW_DAYS} days`;
 
 /** True for a mouse click or a tap. A key press (Enter, Space) or a screen reader's usual activation of a button clicks with a count of 0, and the second click of a double click counts 2. */
 const aClick = (e: ReactMouseEvent<HTMLElement>): boolean => e.detail === 1;
@@ -148,8 +152,8 @@ function ReviewDialog({ task, onKeep, onContinue }: { task: Task; onKeep: () => 
       )}
       <p className="delete-text delete-undo">
         {synced
-          ? "With sync on, this can't be undone. It reaches your other devices at their next sync. Restoring a backup made before the delete (Settings, Backups) brings the task back only until the next sync merges the delete in again."
-          : "This can't be undone in the app. The only way back is to restore a backup made before the delete (Settings, Backups), which rolls back everything else since then too."}
+          ? `You can restore the task, with all its time, from ${RESTORE_FROM}. With sync on, the delete reaches your other devices at their next sync, and so does a restore. After ${RESTORE_WINDOW_DAYS} days, the only way back is a backup made before the delete (Settings, Backups), which brings the task back only until the next sync merges the delete in again.`
+          : `You can restore the task, with all its time, from ${RESTORE_FROM}. After ${RESTORE_WINDOW_DAYS} days, the only way back is a backup made before the delete (Settings, Backups), which rolls back everything else since then too.`}
       </p>
       {ro.readOnly && <p className="delete-text">{ro.why}</p>}
       <p className="muted delete-hint">{CLICK_ONLY}</p>
@@ -166,7 +170,7 @@ function ConfirmDelete({ task, busy, onKeep, onDelete }: { task: Task; busy: boo
   return (
     <Modal
       open
-      title={`Delete “${task.name}” for good?`}
+      title={`Delete “${task.name}”?`}
       dismissible={false}
       onClose={onKeep}
       footer={
@@ -188,7 +192,7 @@ function ConfirmDelete({ task, busy, onKeep, onDelete }: { task: Task; busy: boo
       }
     >
       <p className="delete-text">
-        This deletes “{task.name}”{logged > 0 ? ` and the ${formatDuration(logged)} logged on it` : ''} from {snapshot.deviceName} and from synced devices. It can&apos;t be undone.
+        This deletes “{task.name}”{logged > 0 ? ` and the ${formatDuration(logged)} logged on it` : ''} from {snapshot.deviceName} and from synced devices. You can restore it from {RESTORE_FROM}.
       </p>
       {away && <p className="delete-text delete-running">{elsewhereText(away.device)}</p>}
       {ro.readOnly && <p className="delete-text">{ro.why}</p>}

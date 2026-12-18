@@ -1,0 +1,455 @@
+{
+  "comment": [
+    "set_task_archived, archive_tasks_before and restore_task, with the deletes that restore_task undoes, run against both the Rust core (service.rs, archive_and_restore_follow_the_table_they_share_with_the_mock) and the IPC mock, so the two cannot drift apart.",
+    "Each case starts from `seed`, on this computer, at `seed.now`, with the lease free. A name in `seed` stands for the id the replay gave that record: `@NAME` in a step's args or rows, the bare NAME as a key of `live`, `archived` and `tasks`.",
+    "Seed: projects are created in order and archived (`archived: true`) after the tasks. Tasks are created in their project; `time` is entered by hand on this computer as [start, end]; then `state` and `stoppedAt` are set on the record as written. `running` means started at `seed.now` on this computer, so it has a timer here.",
+    "Each step sets the clock to `at` when given (RFC 3339 only: the core reads no other form), runs `cmd` with `args`, and expects `ok: true` or `error` (code and exact message). `count` is archive_tasks_before's. `audit` lists the entries that step wrote, as [entity, entityId, action]; a step without it is not checked for them.",
+    "Snapshot facts after the step: `live` (in snapshot.tasks or not), `archived` (TaskView.archived), `tasks` (fields of TaskView), `recentlyDeleted` (the whole list, in order). Instants are a minute or more apart, so every stamp a step writes is at its `at`."
+  ],
+  "seed": {
+    "now": "2026-03-12T12:00:00Z",
+    "projects": [
+      { "as": "P", "name": "Alpha" },
+      { "as": "SHELF", "name": "Shelf", "archived": true },
+      { "as": "GONE", "name": "Gone" }
+    ],
+    "tasks": [
+      {
+        "as": "STOPPED",
+        "project": "P",
+        "name": "Stopped",
+        "state": "stopped",
+        "stoppedAt": "2026-03-10T12:00:00Z",
+        "time": [
+          ["2026-03-10T09:00:00Z", "2026-03-10T10:00:00Z"],
+          ["2026-03-10T10:30:00Z", "2026-03-10T11:00:00Z"]
+        ]
+      },
+      {
+        "as": "OLD",
+        "project": "P",
+        "name": "Old",
+        "state": "stopped",
+        "stoppedAt": "2026-02-20T12:00:00Z",
+        "time": [["2026-02-20T09:00:00Z", "2026-02-20T11:00:00Z"]]
+      },
+      {
+        "as": "PAUSED",
+        "project": "P",
+        "name": "Paused",
+        "state": "paused",
+        "time": [["2026-03-11T09:00:00Z", "2026-03-11T09:30:00Z"]]
+      },
+      { "as": "RUNNING", "project": "P", "name": "Running", "state": "running" },
+      { "as": "DRAFT", "project": "P", "name": "Draft", "state": "draft" },
+      {
+        "as": "SHELVED",
+        "project": "SHELF",
+        "name": "Shelved",
+        "state": "stopped",
+        "stoppedAt": "2026-03-01T12:00:00Z",
+        "time": [["2026-03-01T09:00:00Z", "2026-03-01T10:00:00Z"]]
+      },
+      {
+        "as": "ORPHAN",
+        "project": "GONE",
+        "name": "Orphan",
+        "state": "stopped",
+        "stoppedAt": "2026-03-02T12:00:00Z",
+        "time": [["2026-03-02T09:00:00Z", "2026-03-02T09:45:00Z"]]
+      }
+    ]
+  },
+  "cases": [
+    {
+      "name": "a stopped task is archived and unarchived, with one entry each way and none for no change",
+      "steps": [
+        {
+          "at": "2026-03-12T13:00:00Z",
+          "cmd": "set_task_archived",
+          "args": { "id": "@STOPPED", "archived": true },
+          "ok": true,
+          "audit": [["task", "@STOPPED", "archive"]],
+          "live": { "STOPPED": true },
+          "archived": { "STOPPED": true, "OLD": false },
+          "tasks": { "STOPPED": { "unbilledSecs": 5400, "state": "stopped" } }
+        },
+        {
+          "at": "2026-03-12T13:01:00Z",
+          "cmd": "set_task_archived",
+          "args": { "id": "@STOPPED", "archived": true },
+          "ok": true,
+          "audit": [],
+          "archived": { "STOPPED": true }
+        },
+        {
+          "at": "2026-03-12T13:02:00Z",
+          "cmd": "set_task_archived",
+          "args": { "id": "@STOPPED", "archived": false },
+          "ok": true,
+          "audit": [["task", "@STOPPED", "unarchive"]],
+          "archived": { "STOPPED": false }
+        }
+      ]
+    },
+    {
+      "name": "a paused task can be archived",
+      "steps": [
+        {
+          "at": "2026-03-12T13:00:00Z",
+          "cmd": "set_task_archived",
+          "args": { "id": "@PAUSED", "archived": true },
+          "ok": true,
+          "audit": [["task", "@PAUSED", "archive"]],
+          "archived": { "PAUSED": true }
+        }
+      ]
+    },
+    {
+      "name": "a draft can't be archived, either way",
+      "steps": [
+        {
+          "at": "2026-03-12T13:00:00Z",
+          "cmd": "set_task_archived",
+          "args": { "id": "@DRAFT", "archived": true },
+          "error": { "code": "conflict", "message": "a draft can't be archived; delete the draft instead" },
+          "audit": [],
+          "archived": { "DRAFT": false }
+        },
+        {
+          "cmd": "set_task_archived",
+          "args": { "id": "@DRAFT", "archived": false },
+          "error": { "code": "conflict", "message": "a draft can't be archived; delete the draft instead" },
+          "audit": []
+        }
+      ]
+    },
+    {
+      "name": "a running task can't be archived, and unarchiving one that isn't archived changes nothing",
+      "steps": [
+        {
+          "at": "2026-03-12T13:00:00Z",
+          "cmd": "set_task_archived",
+          "args": { "id": "@RUNNING", "archived": true },
+          "error": { "code": "conflict", "message": "this task is running; pause or stop it before archiving it" },
+          "audit": [],
+          "archived": { "RUNNING": false }
+        },
+        {
+          "cmd": "set_task_archived",
+          "args": { "id": "@RUNNING", "archived": false },
+          "ok": true,
+          "audit": []
+        }
+      ]
+    },
+    {
+      "name": "an archived task is not started until it is unarchived",
+      "steps": [
+        {
+          "at": "2026-03-12T13:00:00Z",
+          "cmd": "set_task_archived",
+          "args": { "id": "@OLD", "archived": true },
+          "ok": true
+        },
+        {
+          "at": "2026-03-12T13:01:00Z",
+          "cmd": "start_task",
+          "args": { "id": "@OLD" },
+          "error": { "code": "conflict", "message": "this task is archived; unarchive it first" },
+          "audit": [],
+          "tasks": { "OLD": { "state": "stopped", "archived": true } }
+        }
+      ]
+    },
+    {
+      "name": "an unknown or deleted task can't be archived",
+      "steps": [
+        {
+          "at": "2026-03-12T13:00:00Z",
+          "cmd": "set_task_archived",
+          "args": { "id": "no-such-task", "archived": true },
+          "error": { "code": "not_found", "message": "task not found" }
+        },
+        {
+          "at": "2026-03-12T13:01:00Z",
+          "cmd": "delete_task",
+          "args": { "id": "@OLD" },
+          "ok": true
+        },
+        {
+          "at": "2026-03-12T13:02:00Z",
+          "cmd": "set_task_archived",
+          "args": { "id": "@OLD", "archived": true },
+          "error": { "code": "not_found", "message": "task not found" },
+          "audit": []
+        }
+      ]
+    },
+    {
+      "name": "the bulk archive takes the stopped tasks whose stop and last time are both before the instant",
+      "steps": [
+        {
+          "at": "2026-03-12T13:00:00Z",
+          "cmd": "archive_tasks_before",
+          "args": { "before": "2026-03-10T12:00:00Z" },
+          "ok": true,
+          "count": 3,
+          "audit": [["task", "", "archive"]],
+          "archived": { "OLD": true, "SHELVED": true, "ORPHAN": true, "STOPPED": false, "PAUSED": false, "RUNNING": false, "DRAFT": false }
+        },
+        {
+          "at": "2026-03-12T13:01:00Z",
+          "cmd": "archive_tasks_before",
+          "args": { "before": "2026-03-10T08:00:01-04:00" },
+          "ok": true,
+          "count": 1,
+          "audit": [["task", "", "archive"]],
+          "archived": { "STOPPED": true, "PAUSED": false }
+        },
+        {
+          "at": "2026-03-12T13:02:00Z",
+          "cmd": "archive_tasks_before",
+          "args": { "before": "2026-03-12T13:02:00Z" },
+          "ok": true,
+          "count": 0,
+          "audit": []
+        }
+      ]
+    },
+    {
+      "name": "the bulk archive refuses what isn't a time",
+      "steps": [
+        {
+          "at": "2026-03-12T13:00:00Z",
+          "cmd": "archive_tasks_before",
+          "args": { "before": "not a date" },
+          "error": { "code": "validation", "message": "the date is not a valid time" },
+          "audit": [],
+          "archived": { "OLD": false }
+        }
+      ]
+    },
+    {
+      "name": "a deleted draft is listed with no time and comes back by a restore",
+      "steps": [
+        {
+          "at": "2026-03-12T13:00:00Z",
+          "cmd": "delete_draft",
+          "args": { "id": "@DRAFT" },
+          "ok": true,
+          "audit": [],
+          "live": { "DRAFT": false },
+          "recentlyDeleted": [
+            { "id": "@DRAFT", "name": "Draft", "projectId": "@P", "deletedAt": "2026-03-12T13:00:00Z", "kind": "draft", "loggedSecs": 0 }
+          ]
+        },
+        {
+          "at": "2026-03-12T14:00:00Z",
+          "cmd": "restore_task",
+          "args": { "id": "@DRAFT" },
+          "ok": true,
+          "audit": [["task", "@DRAFT", "restore"]],
+          "live": { "DRAFT": true },
+          "tasks": { "DRAFT": { "state": "draft" } },
+          "recentlyDeleted": []
+        }
+      ]
+    },
+    {
+      "name": "a task deleted with its time comes back with all of it, archived as it was",
+      "steps": [
+        {
+          "at": "2026-03-12T13:00:00Z",
+          "cmd": "set_task_archived",
+          "args": { "id": "@STOPPED", "archived": true },
+          "ok": true
+        },
+        {
+          "at": "2026-03-12T13:01:00Z",
+          "cmd": "delete_task",
+          "args": { "id": "@STOPPED" },
+          "ok": true,
+          "audit": [["task", "@STOPPED", "delete"]],
+          "live": { "STOPPED": false },
+          "recentlyDeleted": [
+            { "id": "@STOPPED", "name": "Stopped", "projectId": "@P", "deletedAt": "2026-03-12T13:01:00Z", "kind": "withTime", "loggedSecs": 5400 }
+          ]
+        },
+        {
+          "at": "2026-03-20T09:00:00Z",
+          "cmd": "restore_task",
+          "args": { "id": "@STOPPED" },
+          "ok": true,
+          "audit": [["task", "@STOPPED", "restore"]],
+          "live": { "STOPPED": true },
+          "archived": { "STOPPED": true },
+          "tasks": { "STOPPED": { "state": "stopped", "unbilledSecs": 5400, "billedSecs": 0 } },
+          "recentlyDeleted": []
+        }
+      ]
+    },
+    {
+      "name": "the newest deletion is listed first, each with the time it brings back",
+      "steps": [
+        { "at": "2026-03-12T13:00:00Z", "cmd": "delete_draft", "args": { "id": "@DRAFT" }, "ok": true },
+        { "at": "2026-03-12T14:00:00Z", "cmd": "delete_task", "args": { "id": "@PAUSED" }, "ok": true },
+        {
+          "at": "2026-03-12T15:00:00Z",
+          "cmd": "delete_task",
+          "args": { "id": "@OLD" },
+          "ok": true,
+          "recentlyDeleted": [
+            { "id": "@OLD", "name": "Old", "projectId": "@P", "deletedAt": "2026-03-12T15:00:00Z", "kind": "withTime", "loggedSecs": 7200 },
+            { "id": "@PAUSED", "name": "Paused", "projectId": "@P", "deletedAt": "2026-03-12T14:00:00Z", "kind": "withTime", "loggedSecs": 1800 },
+            { "id": "@DRAFT", "name": "Draft", "projectId": "@P", "deletedAt": "2026-03-12T13:00:00Z", "kind": "draft", "loggedSecs": 0 }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a deletion is listed and restorable for 32 days to the second, then hidden and refused",
+      "steps": [
+        { "at": "2026-03-12T12:59:00Z", "cmd": "delete_task", "args": { "id": "@STOPPED" }, "ok": true },
+        { "at": "2026-03-12T13:00:00Z", "cmd": "delete_task", "args": { "id": "@OLD" }, "ok": true },
+        { "at": "2026-03-12T13:01:00Z", "cmd": "delete_draft", "args": { "id": "@DRAFT" }, "ok": true },
+        {
+          "at": "2026-04-13T12:59:00Z",
+          "cmd": "restore_task",
+          "args": { "id": "@STOPPED" },
+          "ok": true,
+          "audit": [["task", "@STOPPED", "restore"]],
+          "live": { "STOPPED": true },
+          "tasks": { "STOPPED": { "unbilledSecs": 5400 } },
+          "recentlyDeleted": [
+            { "id": "@DRAFT", "name": "Draft", "projectId": "@P", "deletedAt": "2026-03-12T13:01:00Z", "kind": "draft", "loggedSecs": 0 },
+            { "id": "@OLD", "name": "Old", "projectId": "@P", "deletedAt": "2026-03-12T13:00:00Z", "kind": "withTime", "loggedSecs": 7200 }
+          ]
+        },
+        {
+          "at": "2026-04-13T13:00:00Z",
+          "cmd": "get_snapshot",
+          "args": {},
+          "ok": true,
+          "recentlyDeleted": [
+            { "id": "@DRAFT", "name": "Draft", "projectId": "@P", "deletedAt": "2026-03-12T13:01:00Z", "kind": "draft", "loggedSecs": 0 },
+            { "id": "@OLD", "name": "Old", "projectId": "@P", "deletedAt": "2026-03-12T13:00:00Z", "kind": "withTime", "loggedSecs": 7200 }
+          ]
+        },
+        {
+          "at": "2026-04-13T13:00:01Z",
+          "cmd": "restore_task",
+          "args": { "id": "@OLD" },
+          "error": { "code": "conflict", "message": "deleted more than 32 days ago; restore a backup instead" },
+          "audit": [],
+          "live": { "OLD": false },
+          "recentlyDeleted": [
+            { "id": "@DRAFT", "name": "Draft", "projectId": "@P", "deletedAt": "2026-03-12T13:01:00Z", "kind": "draft", "loggedSecs": 0 }
+          ]
+        },
+        {
+          "cmd": "restore_task",
+          "args": { "id": "@DRAFT" },
+          "ok": true,
+          "audit": [["task", "@DRAFT", "restore"]],
+          "live": { "DRAFT": true },
+          "recentlyDeleted": []
+        },
+        {
+          "at": "2026-04-14T13:00:00Z",
+          "cmd": "restore_task",
+          "args": { "id": "@OLD" },
+          "error": { "code": "conflict", "message": "deleted more than 32 days ago; restore a backup instead" },
+          "recentlyDeleted": []
+        }
+      ]
+    },
+    {
+      "name": "the 32 days count from the latest deletion",
+      "steps": [
+        { "at": "2026-03-12T13:00:00Z", "cmd": "delete_task", "args": { "id": "@STOPPED" }, "ok": true },
+        { "at": "2026-04-01T13:00:00Z", "cmd": "restore_task", "args": { "id": "@STOPPED" }, "ok": true },
+        { "at": "2026-04-21T13:00:00Z", "cmd": "delete_task", "args": { "id": "@STOPPED" }, "ok": true },
+        {
+          "at": "2026-05-11T13:00:00Z",
+          "cmd": "get_snapshot",
+          "args": {},
+          "ok": true,
+          "recentlyDeleted": [
+            { "id": "@STOPPED", "name": "Stopped", "projectId": "@P", "deletedAt": "2026-04-21T13:00:00Z", "kind": "withTime", "loggedSecs": 5400 }
+          ]
+        },
+        {
+          "cmd": "restore_task",
+          "args": { "id": "@STOPPED" },
+          "ok": true,
+          "audit": [["task", "@STOPPED", "restore"]],
+          "live": { "STOPPED": true },
+          "recentlyDeleted": []
+        }
+      ]
+    },
+    {
+      "name": "a task can't be restored once its project is deleted, and 33 days on it is too old first",
+      "steps": [
+        { "at": "2026-03-12T13:00:00Z", "cmd": "delete_task", "args": { "id": "@ORPHAN" }, "ok": true },
+        { "at": "2026-03-12T13:01:00Z", "cmd": "delete_project", "args": { "id": "@GONE" }, "ok": true },
+        {
+          "at": "2026-03-12T13:02:00Z",
+          "cmd": "restore_task",
+          "args": { "id": "@ORPHAN" },
+          "error": { "code": "conflict", "message": "its project was deleted; this task can't be restored" },
+          "audit": [],
+          "live": { "ORPHAN": false }
+        },
+        {
+          "at": "2026-04-14T13:00:00Z",
+          "cmd": "restore_task",
+          "args": { "id": "@ORPHAN" },
+          "error": { "code": "conflict", "message": "deleted more than 32 days ago; restore a backup instead" }
+        }
+      ]
+    },
+    {
+      "name": "a task comes back into an archived project",
+      "steps": [
+        { "at": "2026-03-12T13:00:00Z", "cmd": "delete_task", "args": { "id": "@SHELVED" }, "ok": true },
+        {
+          "at": "2026-03-12T13:30:00Z",
+          "cmd": "restore_task",
+          "args": { "id": "@SHELVED" },
+          "ok": true,
+          "audit": [["task", "@SHELVED", "restore"]],
+          "live": { "SHELVED": true },
+          "tasks": { "SHELVED": { "unbilledSecs": 3600 } }
+        }
+      ]
+    },
+    {
+      "name": "only a deleted task is restored, and an unknown one isn't found",
+      "steps": [
+        {
+          "at": "2026-03-12T13:00:00Z",
+          "cmd": "restore_task",
+          "args": { "id": "@STOPPED" },
+          "error": { "code": "conflict", "message": "this task isn't deleted" },
+          "audit": []
+        },
+        {
+          "cmd": "restore_task",
+          "args": { "id": "no-such-task" },
+          "error": { "code": "not_found", "message": "task not found" }
+        },
+        { "at": "2026-03-12T13:01:00Z", "cmd": "delete_draft", "args": { "id": "@DRAFT" }, "ok": true },
+        { "at": "2026-03-12T13:02:00Z", "cmd": "restore_task", "args": { "id": "@DRAFT" }, "ok": true },
+        {
+          "at": "2026-03-12T13:03:00Z",
+          "cmd": "restore_task",
+          "args": { "id": "@DRAFT" },
+          "error": { "code": "conflict", "message": "this task isn't deleted" },
+          "audit": []
+        }
+      ]
+    }
+  ]
+}

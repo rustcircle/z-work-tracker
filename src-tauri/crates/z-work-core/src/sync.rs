@@ -561,15 +561,12 @@ pub struct FolderPreview {
     pub warnings: Vec<String>,
 }
 
-/// The segments a person would count. Those of a task deleted with its time stay in the file, unseen.
+/// The segments a person would count. Those of a task deleted with its time stay in the file, unseen, until it is
+/// restored.
 fn segments_shown(data: &Shared) -> usize {
     data.segments
         .values()
-        .filter(|s| {
-            data.tasks
-                .get(&s.task_id)
-                .is_none_or(|t| t.discarded.is_none())
-        })
+        .filter(|s| data.tasks.get(&s.task_id).is_none_or(|t| !t.is_discarded()))
         .count()
 }
 
@@ -2565,6 +2562,36 @@ mod tests {
         // A folder's preview counts what a person would see.
         let pv = preview_folder(&RealIo, root.path(), "someone-else", clock.now());
         assert_eq!((pv.tasks, pv.segments), (0, 0));
+    }
+
+    /// The segments of a task deleted with its time count again once a restore is later than the delete.
+    #[test]
+    fn the_segments_of_a_restored_task_are_shown_again() {
+        use crate::machine::tests::{ctx, project_input, task_input};
+        use crate::model::{Segment, Stamp};
+        let c = ctx("2026-01-01T08:00:00Z");
+        let mut s = Shared::default();
+        let p = s.create_project(&c, &project_input("A")).unwrap();
+        let t = s.create_task(&c, &task_input("T", &p)).unwrap();
+        let segment = Segment {
+            id: "g".into(),
+            task_id: t.clone(),
+            device_id: "d".into(),
+            start: c.now,
+            end: Some(c.now.later(60)),
+            ..Segment::default()
+        };
+        s.segments.insert("g".into(), segment);
+        assert_eq!(segments_shown(&s), 1);
+        s.delete_task(&c, &t).unwrap();
+        assert_eq!(segments_shown(&s), 0);
+        let task = s.tasks.get_mut(&t).unwrap();
+        let deleted = task.discarded.clone().unwrap();
+        task.restored_stamp = Some(Stamp {
+            at: deleted.at.later(1),
+            by: deleted.by,
+        });
+        assert_eq!(segments_shown(&s), 1);
     }
 
     #[test]

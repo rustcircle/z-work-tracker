@@ -17,9 +17,9 @@ use crate::hlc::{self, CLOCK_BEHIND_WARN_SECS, HLC_MAX_LEAD_SECS};
 use crate::idle::{ClockStep, IdleTracker, NewGap};
 use crate::lease::{LOST_DEVICE_SILENCE_SECS, LeaseState, LeaseStateName};
 use crate::machine::{
-    Ctx, PatchOutcome, PauseRequestDue, ProjectInput, RateInput, RequiredField, RoundingInput,
-    ShiftInput, SubtaskTagsExpected, SubtaskTagsOutcome, TaskExpected, TaskInput, TaskPatch,
-    Transition, cold_required, doc_has_text,
+    ARCHIVED_TASK, Ctx, PatchOutcome, PauseRequestDue, ProjectInput, RateInput, RequiredField,
+    RoundingInput, ShiftInput, SubtaskTagsExpected, SubtaskTagsOutcome, TaskExpected, TaskInput,
+    TaskPatch, Transition, cold_required, doc_has_text,
 };
 use crate::merge::merge;
 use crate::model::{
@@ -781,6 +781,35 @@ impl Service {
         self.mutate(|f, c| f.data.delete_task(c, id))
     }
 
+    /// Refused while read-only before anything else, even when the task already is what is asked, as the page's own
+    /// gate does (`READ_ONLY_BLOCKED` in the IPC mock).
+    pub fn set_task_archived(&mut self, id: &str, archived: bool) -> Result<(), CoreError> {
+        self.lease_gate()?;
+        self.mutate(|f, c| f.data.set_task_archived(c, id, archived))
+    }
+
+    /// Archives the stopped tasks last worked before `before`, any RFC 3339 instant: the page sends the local midnight
+    /// of the day the user chose. Returns how many. When none qualify nothing is committed, so nothing is written.
+    /// Refused while read-only before anything else, like `set_task_archived`.
+    pub fn archive_tasks_before(&mut self, before: &str) -> Result<usize, CoreError> {
+        self.lease_gate()?;
+        let before = Ts::parse(before)
+            .ok_or_else(|| CoreError::Validation("the date is not a valid time".into()))?;
+        let source = self.end_source();
+        let end_of = |s: &Segment| source.end_of(s);
+        if self.file.data.archivable_before(before, &end_of).is_empty() {
+            return Ok(0);
+        }
+        self.mutate(|f, c| Ok(f.data.archive_tasks_before(c, before, &end_of)))
+    }
+
+    /// Brings back a task deleted in the last 32 days (`Shared::restore_task`). Refused while read-only before anything
+    /// else, like `set_task_archived`.
+    pub fn restore_task(&mut self, id: &str) -> Result<(), CoreError> {
+        self.lease_gate()?;
+        self.mutate(|f, c| f.data.restore_task(c, id))
+    }
+
     fn with_beat<R>(f: &mut LocalFile, c: &Ctx<'_>, r: R) -> R {
         f.last_heartbeat = Some(c.now);
         r
@@ -824,6 +853,10 @@ impl Service {
     }
 
     pub fn start_task(&mut self, id: &str) -> Result<Transition, CoreError> {
+        // Unarchiving is what an archived task needs first, before even a cold launch's fields (`Shared::begin`).
+        if self.file.data.live_task(id).is_ok_and(|t| t.archived) {
+            return Err(CoreError::Conflict(ARCHIVED_TASK.into()));
+        }
         self.check_cold_fields(id)?;
         self.settle_away()?;
         let out = self.mutate(|f, c| {
@@ -2543,6 +2576,7 @@ impl Service {
         let figures = self.figures();
         let source = self.end_source();
         let end_of = |s: &Segment| source.end_of(s);
+        let last_worked = data.last_worked(&end_of);
         let all_pieces = pieces::pieces(data, &end_of);
         let totals = task_totals(data, &all_pieces);
         let unconfirmed = pieces::unconfirmed_secs(data);
@@ -2592,11 +2626,16 @@ impl Service {
                 pause_reason: t.pause_reason.clone(),
                 created_at: t.created_at,
                 stopped_at: t.stopped_at,
-                // A task deleted with its time leaves no trace, not even "an earlier task".
+                last_active_at: last_worked
+                    .get(t.id.as_str())
+                    .map_or(t.created_at, |&worked| t.created_at.max(worked))
+                    .max(t.state_stamp.at),
+                archived: t.archived,
+                // A task deleted with its time leaves no trace, not even "an earlier task", until it is restored.
                 continued_from: t
                     .continued_from
                     .clone()
-                    .filter(|from| data.tasks.get(from).is_none_or(|f| f.discarded.is_none())),
+                    .filter(|from| data.tasks.get(from).is_none_or(|f| !f.is_discarded())),
                 tags: t.tags.clone(),
                 active_subtask: t.active_subtask.clone(),
                 subtasks: subtasks::items(&t.description)
@@ -2796,6 +2835,7 @@ impl Service {
             tzdb_version: chrono_tz::IANA_TZDB_VERSION,
             projects,
             tasks,
+            recently_deleted: data.recently_deleted(self.now(), &end_of),
             segments,
             shifts: data
                 .shifts
@@ -2988,7 +3028,8 @@ impl TimerLost {
     fn of(task: Option<&Task>) -> Self {
         const KEPT: &str = "The time up to now is kept.";
         let (how, by, then) = match task {
-            Some(t) if t.discarded.is_some() => (
+            // Deleted with its time and not restored since. One restored is a task like any other.
+            Some(t) if t.is_discarded() => (
                 "deleted",
                 t.discarded.as_ref().map(|d| d.by.as_str()),
                 "The time logged on it is gone from every view.",
@@ -3048,6 +3089,7 @@ mod tests {
     use super::*;
     use crate::testkit::crash_image;
     use crate::time::ManualClock;
+    use serde_json::json;
 
     const T0: &str = "2026-03-01T09:00:00Z";
 
@@ -9302,5 +9344,1009 @@ mod tests {
         assert!(d.absorb_remote(&Shared::default(), BTreeMap::new(), Vec::new()));
         assert_eq!(d.file().data.segments[&seg].edit, None);
         assert!(!d.absorb_remote(&Shared::default(), BTreeMap::new(), Vec::new()));
+    }
+
+    fn conflict_text<T: std::fmt::Debug>(r: Result<T, CoreError>) -> String {
+        match r {
+            Err(CoreError::Conflict(m)) => m,
+            other => panic!("not a conflict: {other:?}"),
+        }
+    }
+
+    /// Archiving puts a task away and nothing else: every figure of the period is what it was.
+    #[test]
+    fn archived_task_still_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let mut s = open(dir.path(), &clock);
+        let p = s.create_project(&pinput("P")).unwrap();
+        s.set_rate(&RateInput {
+            project_id: p.clone(),
+            rate_cents: Some(4200),
+            currency: "EUR".into(),
+            effective_from: None,
+            confirm_retroactive: false,
+        })
+        .unwrap();
+        let stopped = s.create_task(&tinput("Stopped", &p)).unwrap();
+        let paused = s.create_task(&tinput("Paused", &p)).unwrap();
+        s.start_task(&stopped).unwrap();
+        clock.advance(5400);
+        s.stop_task(&stopped).unwrap();
+        s.start_task(&paused).unwrap();
+        clock.advance(1800);
+        s.pause_task(&paused).unwrap();
+        clock.advance(600);
+        // The clock jumped with no heartbeat in between, which reads as time away: it was work.
+        for gap in pending_gaps(&s) {
+            s.decide_gap(&gap.id, GapDecision::Keep).unwrap();
+        }
+        let day = |d: u32| chrono::NaiveDate::from_ymd_opt(2026, 3, d).unwrap();
+        let figures = |s: &Service| {
+            let snap = s.snapshot();
+            let tasks: Vec<(String, i64, i64, i64, i64)> = snap
+                .tasks
+                .iter()
+                .map(|t| {
+                    let secs = (
+                        t.billed_secs,
+                        t.unbilled_secs,
+                        t.thinking_secs,
+                        t.pause_secs,
+                    );
+                    (t.id.clone(), secs.0, secs.1, secs.2, secs.3)
+                })
+                .collect();
+            let projects = serde_json::to_value(&snap.projects).unwrap();
+            let segments = serde_json::to_value(&snap.segments).unwrap();
+            let bill = s.summary_preview(&this_month(&p)).unwrap();
+            let sheets =
+                crate::analytics::period_sheets(&s.export_source(), "UTC", day(1), day(31))
+                    .unwrap();
+            let analysis = serde_json::to_value(sheets).unwrap();
+            (tasks, projects, segments, bill, analysis)
+        };
+        let before = figures(&s);
+        // Two hours at 42 EUR an hour.
+        assert_eq!(before.3.totals.get("EUR"), Some(&8400));
+        assert_eq!(before.3.exact_secs, 7200);
+
+        s.set_task_archived(&stopped, true).unwrap();
+        s.set_task_archived(&paused, true).unwrap();
+        assert!(s.snapshot().tasks.iter().all(|t| t.archived));
+        let after = figures(&s);
+        assert_eq!(after.0, before.0, "task seconds");
+        assert_eq!(after.1, before.1, "project figures");
+        assert_eq!(after.2, before.2, "timeline segments");
+        assert_eq!(after.3, before.3, "billing summary preview");
+        assert_eq!(after.4, before.4, "analysis sheets");
+        // And a summary of the period bills them.
+        s.create_summary(&this_month(&p)).unwrap();
+        assert!(
+            s.snapshot()
+                .tasks
+                .iter()
+                .all(|t| t.unbilled_secs == 0 && t.billed_secs > 0)
+        );
+    }
+
+    /// Unarchiving is what an archived task needs first: before a cold launch's fields for a start, and before its
+    /// state for a start or a resume. A resume on a cold launch is refused as one before that, as always.
+    #[test]
+    fn an_archived_task_is_refused_before_anything_else_a_start_resume_or_continue_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let mut s = open(dir.path(), &clock);
+        let p = s.create_project(&pinput("P")).unwrap();
+        let t = s.create_task(&tinput("T", &p)).unwrap();
+        let paused = s.create_task(&tinput("Paused", &p)).unwrap();
+        s.start_task(&t).unwrap();
+        clock.advance(600);
+        s.stop_task(&t).unwrap();
+        s.start_task(&paused).unwrap();
+        clock.advance(600);
+        s.pause_task(&paused).unwrap();
+        s.set_task_archived(&t, true).unwrap();
+        s.set_task_archived(&paused, true).unwrap();
+        // A field a cold launch asks for is missing.
+        let blank = TaskInput {
+            description: Value::Null,
+            ..tinput("T", &p)
+        };
+        s.update_task(&t, &blank).unwrap();
+        let next = TaskInput {
+            continued_from: Some(t.clone()),
+            ..tinput("Next", &p)
+        };
+
+        s.warm = false;
+        assert_eq!(conflict_text(s.start_task(&t)), ARCHIVED_TASK);
+        assert!(matches!(
+            s.resume_task(&paused),
+            Err(CoreError::ColdStartRequired)
+        ));
+        s.warm = true;
+        assert_eq!(conflict_text(s.start_task(&t)), ARCHIVED_TASK);
+        assert_eq!(conflict_text(s.resume_task(&paused)), ARCHIVED_TASK);
+        assert_eq!(conflict_text(s.create_task(&next)), ARCHIVED_TASK);
+
+        // Unarchived, the usual answers come back.
+        s.set_task_archived(&t, false).unwrap();
+        s.set_task_archived(&paused, false).unwrap();
+        s.warm = false;
+        assert!(matches!(
+            s.start_task(&t),
+            Err(CoreError::Validation(m)) if m == "Description is required for the first start after launch"
+        ));
+        s.warm = true;
+        assert!(matches!(
+            s.start_task(&t),
+            Err(CoreError::IllegalTransition { .. })
+        ));
+        s.resume_task(&paused).unwrap();
+        s.create_task(&next).unwrap();
+    }
+
+    #[test]
+    fn archive_tasks_before_reads_the_pages_instant_and_writes_nothing_when_nothing_qualifies() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at("2026-03-09T20:00:00Z");
+        let mut s = open(dir.path(), &clock);
+        let p = s.create_project(&pinput("P")).unwrap();
+        let old = s.create_task(&tinput("Old", &p)).unwrap();
+        let recent = s.create_task(&tinput("Recent", &p)).unwrap();
+        s.start_task(&old).unwrap();
+        clock.advance(3600);
+        // 17:00 on the 9th in New York.
+        s.stop_task(&old).unwrap();
+        clock.set("2026-03-10T04:30:00Z");
+        s.start_task(&recent).unwrap();
+        clock.advance(1800);
+        // 01:00 on the 10th in New York.
+        s.stop_task(&recent).unwrap();
+        clock.set("2026-03-11T12:00:00Z");
+
+        let unchanged = (s.revision(), s.store.total_changes(), s.file().data.clone());
+        for bad in [
+            "",
+            "yesterday",
+            "2026-03-10",
+            "2026-03-10T25:00:00Z",
+            "10/03/2026",
+        ] {
+            assert!(
+                matches!(s.archive_tasks_before(bad), Err(CoreError::Validation(m)) if m == "the date is not a valid time"),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            (s.revision(), s.store.total_changes(), s.file().data.clone()),
+            unchanged
+        );
+
+        // The local midnight of the 10th in New York, as the page sends it.
+        assert_eq!(
+            s.archive_tasks_before("2026-03-10T00:00:00-04:00").unwrap(),
+            1
+        );
+        let snap = s.snapshot();
+        let archived = |id: &str| snap.tasks.iter().find(|t| t.id == id).unwrap().archived;
+        assert!(archived(&old) && !archived(&recent));
+        let bulk: Vec<&AuditEntry> = s
+            .file()
+            .data
+            .audit_log
+            .values()
+            .filter(|a| a.entity == "task" && a.entity_id.is_empty())
+            .collect();
+        assert_eq!(bulk.len(), 1);
+        assert_eq!(
+            bulk[0].after,
+            serde_json::json!({ "archivedBefore": "2026-03-10T04:00:00Z", "count": 1, "taskIds": [old] })
+        );
+
+        // The same instant again, as `Date.toISOString` writes it: nothing qualifies, nothing is committed or written.
+        let unchanged = (s.revision(), s.store.total_changes(), s.file().data.clone());
+        assert_eq!(
+            s.archive_tasks_before("2026-03-10T04:00:00.000Z").unwrap(),
+            0
+        );
+        assert_eq!(
+            (s.revision(), s.store.total_changes(), s.file().data.clone()),
+            unchanged
+        );
+        // As is asking for what a task already is.
+        s.set_task_archived(&old, true).unwrap();
+        assert_eq!(s.file().data, unchanged.2);
+        assert_eq!(s.store.total_changes(), unchanged.1);
+    }
+
+    #[test]
+    fn archiving_is_refused_while_read_only_even_when_it_would_change_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let mut s = open(dir.path(), &clock);
+        s.add_sync_target(custom_folder("/not/there")).unwrap();
+        let p = s.create_project(&pinput("P")).unwrap();
+        let t = s.create_task(&tinput("T", &p)).unwrap();
+        s.start_task(&t).unwrap();
+        clock.advance(600);
+        s.stop_task(&t).unwrap();
+        held_by_laptop(&mut s);
+        let before = (s.store.total_changes(), s.file().data.clone());
+
+        let refused = [
+            s.set_task_archived(&t, true),
+            // Already so: refused all the same, as the page does.
+            s.set_task_archived(&t, false),
+            s.archive_tasks_before("2026-03-02T00:00:00Z").map(drop),
+            s.archive_tasks_before("2026-01-01T00:00:00Z").map(drop),
+            s.archive_tasks_before("not a time").map(drop),
+        ];
+        for r in refused {
+            assert_eq!(
+                read_only_error(r),
+                "LAPTOP is using zWorkTracker, so this computer is read-only. Take over from the banner to work here."
+            );
+        }
+        assert_eq!((s.store.total_changes(), s.file().data.clone()), before);
+        assert!(!s.lease.want_claim, "and nothing asks for the lease");
+    }
+
+    fn billed_and_unbilled(s: &Service, id: &str) -> (i64, i64) {
+        let snap = s.snapshot();
+        let task = snap.tasks.iter().find(|x| x.id == id).unwrap();
+        (task.billed_secs, task.unbilled_secs)
+    }
+
+    /// Plan C3: a task deleted with its time comes back with all of it. Every view shows it again, and every figure,
+    /// the analysis included, is what it was before the delete.
+    #[test]
+    fn restore_discarded_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let (mut s, p, t, _) = doomed_world(dir.path(), &clock);
+        let day = |d: u32| chrono::NaiveDate::from_ymd_opt(2026, 3, d).unwrap();
+        let figures = |s: &Service| {
+            let snap = s.snapshot();
+            let task = serde_json::to_value(snap.tasks.iter().find(|x| x.id == t)).unwrap();
+            let projects = serde_json::to_value(&snap.projects).unwrap();
+            let segments = serde_json::to_value((&snap.segments, &snap.raw_segments)).unwrap();
+            let bill = s.summary_preview(&this_month(&p)).unwrap();
+            let sheets =
+                crate::analytics::period_sheets(&s.export_source(), "UTC", day(1), day(31))
+                    .unwrap();
+            let analysis = serde_json::to_value(sheets).unwrap();
+            (task, projects, segments, bill, analysis)
+        };
+        let before = figures(&s);
+        let shown = time_shows(&s, &t, "Doomed");
+        assert!(shown.len() > 5, "{shown:?}");
+
+        s.delete_task(&t).unwrap();
+        let gone = figures(&s);
+        assert_eq!(time_shows(&s, &t, "Doomed"), Vec::<&str>::new());
+        assert_ne!(gone.4, before.4, "the analysis lost its time");
+        assert_eq!(s.snapshot().recently_deleted.len(), 1);
+
+        clock.advance(3600);
+        s.restore_task(&t).unwrap();
+        assert_eq!(time_shows(&s, &t, "Doomed"), shown);
+        let after = figures(&s);
+        assert_eq!(after.0, before.0, "the task");
+        assert_eq!(after.1, before.1, "project figures");
+        assert_eq!(after.2, before.2, "timeline and corrections");
+        assert_eq!(after.3, before.3, "billing summary preview");
+        assert_eq!(after.4, before.4, "analysis sheets");
+        assert!(s.snapshot().recently_deleted.is_empty());
+        let task = &s.file().data.tasks[&t];
+        assert!(task.discarded.is_some() && task.restored_stamp > task.discarded);
+    }
+
+    /// Plan C3: "Recently deleted" in the snapshot, as the page reads it. A deletion is listed for 32 days to the second,
+    /// newest first. After that it is left out, a restore is refused in the core's words, and nothing is purged. A task
+    /// deleted with its time says what comes back (R5): its segments as they count, voided time not at all, and time
+    /// away that was dropped not taken off.
+    #[test]
+    fn deleted_33_days_ago() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let mut s = open(dir.path(), &clock);
+        let p = s.create_project(&pinput("P")).unwrap();
+        let old = s.create_task(&tinput("Old", &p)).unwrap();
+        let recent = s.create_task(&tinput("Recent", &p)).unwrap();
+        let draft = s.create_task(&tinput("Draft", &p)).unwrap();
+        s.start_task(&old).unwrap();
+        work(&mut s, &clock, 30);
+        s.stop_task(&old).unwrap();
+        // Recent: 40 minutes with 10 of them away and dropped, then 20 more that are voided.
+        let t0 = clock.now();
+        s.start_task(&recent).unwrap();
+        work(&mut s, &clock, 40);
+        s.pause_task(&recent).unwrap();
+        s.resume_task(&recent).unwrap();
+        work(&mut s, &clock, 20);
+        s.stop_task(&recent).unwrap();
+        let mut segments: Vec<(Ts, String)> = s
+            .file()
+            .data
+            .segments
+            .values()
+            .filter(|x| x.task_id == recent)
+            .map(|x| (x.start, x.id.clone()))
+            .collect();
+        segments.sort();
+        let (first, second) = (segments[0].1.clone(), segments[1].1.clone());
+        s.void_segment(&second, "not work").unwrap();
+        let gap = s
+            .mutate(|f, c| {
+                Ok(f.data
+                    .add_gap(c, &first, t0.later(600), t0.later(1200), GapKind::Idle))
+            })
+            .unwrap()
+            .unwrap();
+        s.decide_gap(&gap, GapDecision::Drop).unwrap();
+        assert_eq!(
+            billed_and_unbilled(&s, &recent),
+            (0, 1800),
+            "the time away is off the task's own figure"
+        );
+
+        clock.set("2026-03-02T09:00:00Z");
+        s.delete_task(&old).unwrap();
+        clock.set("2026-03-04T09:00:00Z");
+        s.delete_draft(&draft).unwrap();
+        clock.set("2026-03-04T10:00:00Z");
+        s.delete_task(&recent).unwrap();
+        let listed = |s: &Service| -> Vec<String> {
+            s.snapshot()
+                .recently_deleted
+                .iter()
+                .map(|x| x.id.clone())
+                .collect()
+        };
+
+        // 32 days to the second after the oldest deletion: all three, newest first.
+        clock.set("2026-04-03T09:00:00Z");
+        assert_eq!(listed(&s), [recent.as_str(), draft.as_str(), old.as_str()]);
+        assert_eq!(
+            serde_json::to_value(&s.snapshot().recently_deleted).unwrap(),
+            json!([
+                {"id": recent, "name": "Recent", "projectId": p, "deletedAt": "2026-03-04T10:00:00Z", "kind": "withTime", "loggedSecs": 2400},
+                {"id": draft, "name": "Draft", "projectId": p, "deletedAt": "2026-03-04T09:00:00Z", "kind": "draft", "loggedSecs": 0},
+                {"id": old, "name": "Old", "projectId": p, "deletedAt": "2026-03-02T09:00:00Z", "kind": "withTime", "loggedSecs": 1800},
+            ])
+        );
+        // A second later the oldest is left out and refused.
+        clock.set("2026-04-03T09:00:01Z");
+        assert_eq!(listed(&s), [recent.as_str(), draft.as_str()]);
+        let kept = s.file().data.clone();
+        assert_eq!(
+            conflict_text(s.restore_task(&old)),
+            "deleted more than 32 days ago; restore a backup instead"
+        );
+        assert_eq!(s.file().data, kept, "a refusal writes nothing");
+
+        // 33 days after it, 31 after the draft: the draft is listed and comes back, the old task doesn't.
+        clock.set("2026-04-04T09:00:00Z");
+        assert_eq!(listed(&s), [recent.as_str(), draft.as_str()]);
+        assert_eq!(
+            conflict_text(s.restore_task(&old)),
+            crate::machine::DELETED_TOO_LONG_AGO
+        );
+        s.restore_task(&draft).unwrap();
+        assert_eq!(listed(&s), [recent.as_str()]);
+        assert!(s.snapshot().tasks.iter().any(|x| x.id == draft));
+        // Hidden, not purged: the old task and its time are all still in the file, and stay there.
+        drop(s);
+        let s = open(dir.path(), &clock);
+        let data = &s.file().data;
+        assert!(data.tasks[&old].is_discarded());
+        assert_eq!(
+            data.segments.values().filter(|x| x.task_id == old).count(),
+            1
+        );
+        assert!(!s.snapshot().tasks.iter().any(|x| x.id == old));
+    }
+
+    /// Plan C3 risk 2: time on a billing summary can't be deleted, so the time a restore brings back is on none. A
+    /// summary made while the task was deleted left it out. Restored, it shows as not billed, like a late entry, and
+    /// the summary holds what it held.
+    #[test]
+    fn restored_time_shows_unbilled() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let mut s = open(dir.path(), &clock);
+        let p = s.create_project(&pinput("P")).unwrap();
+        let t = s.create_task(&tinput("T", &p)).unwrap();
+        let kept = s.create_task(&tinput("Kept", &p)).unwrap();
+        for (task, minutes) in [(&t, 60), (&kept, 30)] {
+            s.start_task(task).unwrap();
+            work(&mut s, &clock, minutes);
+            s.stop_task(task).unwrap();
+        }
+        assert_eq!(billed_and_unbilled(&s, &t), (0, 3600));
+        s.delete_task(&t).unwrap();
+        let summary = s.create_summary(&this_month(&p)).unwrap();
+        let held = serde_json::to_value(&s.file().data.summaries[&summary]).unwrap();
+        let billed_kept = billed_and_unbilled(&s, &kept);
+        assert_eq!(billed_kept, (1800, 0));
+
+        clock.advance(60);
+        s.restore_task(&t).unwrap();
+        assert_eq!(billed_and_unbilled(&s, &t), (0, 3600), "not billed");
+        assert_eq!(billed_and_unbilled(&s, &kept), billed_kept);
+        assert!(
+            s.file().data.summaries_listing(&t).is_empty(),
+            "on no summary"
+        );
+        let snap = s.snapshot();
+        let raw: Vec<_> = snap
+            .raw_segments
+            .iter()
+            .filter(|r| r.task_id == t)
+            .collect();
+        assert!(!raw.is_empty() && raw.iter().all(|r| !r.billed));
+        assert_eq!(
+            serde_json::to_value(&s.file().data.summaries[&summary]).unwrap(),
+            held,
+            "the summary holds what it held"
+        );
+        let unbilled = s.summary_preview(&this_month(&p)).unwrap();
+        assert_eq!(unbilled.rows.len(), 1);
+        assert_eq!(unbilled.rows[0].task_id, t, "the next summary can take it");
+        // Being on none, it can be deleted again.
+        s.delete_task(&t).unwrap();
+    }
+
+    /// A computer syncing through `root` with the real file system and no lease thread, as in sync.rs's tests.
+    fn synced_at(
+        clock: &ManualClock,
+        root: &Path,
+    ) -> (std::sync::Mutex<Service>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = open(dir.path(), clock);
+        s.add_sync_target(SyncTarget {
+            provider: SyncProvider::Custom,
+            root: root.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+        (std::sync::Mutex::new(s), dir)
+    }
+
+    /// What still read the delete marker treats a restored task as live (C1 notes): a task continued from it shows the
+    /// link again, and a timer of it on another computer is not stopped as deleted when the delete and the restore
+    /// reach that computer together. One stopped for the delete before the restore came stays stopped, is told once,
+    /// and gets its time back.
+    #[test]
+    fn a_restored_task_is_live_for_its_continuations_and_for_a_timer_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let (mut s, source) = running(dir.path(), &clock);
+        work(&mut s, &clock, 10);
+        s.pause_task(&source).unwrap();
+        let p = s.file().data.tasks[&source].project_id.clone();
+        let next = s
+            .create_task(&TaskInput {
+                continued_from: Some(source.clone()),
+                ..tinput("Next", &p)
+            })
+            .unwrap();
+        let link = |s: &Service| {
+            s.snapshot()
+                .tasks
+                .iter()
+                .find(|x| x.id == next)
+                .unwrap()
+                .continued_from
+                .clone()
+        };
+        s.delete_task(&source).unwrap();
+        assert_eq!(link(&s), None);
+        // And so does the word for a timer a sync stops here: deleted only while it is.
+        let lost = TimerLost::of(s.file().data.tasks.get(&source));
+        assert_eq!(
+            (lost.how, lost.then),
+            ("deleted", "The time logged on it is gone from every view.")
+        );
+        s.restore_task(&source).unwrap();
+        assert_eq!(link(&s), Some(source.clone()), "the link is back");
+        let lost = TimerLost::of(s.file().data.tasks.get(&source));
+        assert_eq!(
+            (lost.how, lost.then),
+            (
+                "paused",
+                "The time up to now is kept. Resume it if you're still working."
+            )
+        );
+
+        let stopped = |s: &Service| {
+            s.snapshot()
+                .notices
+                .iter()
+                .filter(|n| n.message.contains("so its timer here has stopped"))
+                .map(|n| n.message.clone())
+                .collect::<Vec<_>>()
+        };
+        for restore_first in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let (a, _a_dir) = synced_at(&clock, root.path());
+            let (b, _b_dir) = synced_at(&clock, root.path());
+            let cycle = |d: &std::sync::Mutex<Service>| {
+                crate::sync::run_cycle(d, &crate::sync::RealIo);
+            };
+            let t = {
+                let mut a = a.lock().unwrap();
+                let p = a.create_project(&pinput("P")).unwrap();
+                a.create_task(&tinput("T", &p)).unwrap()
+            };
+            cycle(&a);
+            cycle(&b);
+            b.lock().unwrap().start_task(&t).unwrap();
+            b.lock().unwrap().observe_activity(Some(0)).unwrap();
+            cycle(&b);
+            cycle(&a);
+            clock.advance(60);
+            b.lock().unwrap().observe_activity(Some(0)).unwrap();
+            // The other computer deletes it with the timer running here, as it may.
+            a.lock().unwrap().delete_task(&t).unwrap();
+            if restore_first {
+                clock.advance(60);
+                a.lock().unwrap().restore_task(&t).unwrap();
+            }
+            cycle(&a);
+            cycle(&b);
+            let own_open = |d: &std::sync::Mutex<Service>| {
+                let s = d.lock().unwrap();
+                s.file().data.own_open_segments(&s.file().device_id).len()
+            };
+            if restore_first {
+                // It reached here already restored: the timer runs on, and nothing is said.
+                assert_eq!(own_open(&b), 1);
+                assert_eq!(stopped(&b.lock().unwrap()), Vec::<String>::new());
+                assert_eq!(
+                    b.lock().unwrap().file().data.tasks[&t].state,
+                    TaskState::Running
+                );
+                continue;
+            }
+            assert_eq!(own_open(&b), 0);
+            assert_eq!(stopped(&b.lock().unwrap()).len(), 1);
+            assert!(stopped(&b.lock().unwrap())[0].contains("was deleted on"));
+            clock.advance(60);
+            a.lock().unwrap().restore_task(&t).unwrap();
+            cycle(&a);
+            cycle(&b);
+            cycle(&a);
+            assert_eq!(own_open(&b), 0, "not started again");
+            let b = b.lock().unwrap();
+            assert_eq!(stopped(&b).len(), 1, "told once, for the delete");
+            assert_eq!(b.file().data.tasks[&t].state, TaskState::Paused);
+            assert!(
+                b.snapshot()
+                    .tasks
+                    .iter()
+                    .any(|x| x.id == t && x.unbilled_secs > 0),
+                "its time is back"
+            );
+            assert_eq!(a.lock().unwrap().file().data, b.file().data);
+        }
+    }
+
+    /// The table in fixtures/archive-restore-parity.json, which the IPC mock runs too: see its comment for the format.
+    fn parity_world(s: &mut Service, seed: &Value) -> BTreeMap<String, String> {
+        let text = |v: &Value| v.as_str().unwrap().to_owned();
+        let ts = |v: &Value| Ts::parse(v.as_str().unwrap()).unwrap();
+        s.mutate(|f, c| {
+            let d = &mut f.data;
+            let mut ids = BTreeMap::new();
+            for p in seed["projects"].as_array().unwrap() {
+                let id = d.create_project(c, &pinput(&text(&p["name"])))?;
+                ids.insert(text(&p["as"]), id);
+            }
+            for t in seed["tasks"].as_array().unwrap() {
+                let project = ids[&text(&t["project"])].clone();
+                let id = d.create_task(c, &tinput(&text(&t["name"]), &project))?;
+                for span in t
+                    .get("time")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    d.add_manual_entry(
+                        c,
+                        &ManualEntryInput {
+                            task_id: id.clone(),
+                            start: ts(&span[0]),
+                            end: ts(&span[1]),
+                            reason: "seed".into(),
+                            subtask_id: None,
+                            allow_overlap: true,
+                        },
+                    )?;
+                }
+                match t["state"].as_str().unwrap() {
+                    "draft" => {}
+                    "running" => {
+                        d.start(c, &id)?;
+                    }
+                    state => {
+                        let task = d.tasks.get_mut(&id).unwrap();
+                        task.state = serde_json::from_value(json!(state)).unwrap();
+                        task.stopped_at = t.get("stoppedAt").map(ts);
+                    }
+                }
+                ids.insert(text(&t["as"]), id);
+            }
+            for p in seed["projects"].as_array().unwrap() {
+                if p["archived"] == json!(true) {
+                    d.set_project_archived(c, &ids[&text(&p["as"])], true)?;
+                }
+            }
+            Ok(ids)
+        })
+        .unwrap()
+    }
+
+    /// `@NAME` strings replaced by the ids the seed gave those records.
+    fn with_ids(v: &Value, ids: &BTreeMap<String, String>) -> Value {
+        match v {
+            Value::String(s) => s
+                .strip_prefix('@')
+                .and_then(|name| ids.get(name))
+                .map_or_else(|| v.clone(), |id| json!(id)),
+            Value::Array(items) => Value::Array(items.iter().map(|x| with_ids(x, ids)).collect()),
+            Value::Object(fields) => Value::Object(
+                fields
+                    .iter()
+                    .map(|(k, x)| (k.clone(), with_ids(x, ids)))
+                    .collect(),
+            ),
+            _ => v.clone(),
+        }
+    }
+
+    /// The same table runs against the IPC mock, so the two can't drift apart.
+    #[test]
+    fn archive_and_restore_follow_the_table_they_share_with_the_mock() {
+        const TABLE: &str = include_str!("../../../../fixtures/archive-restore-parity.json");
+        let table: Value = serde_json::from_str(TABLE).unwrap();
+        let seed = &table["seed"];
+        let mut steps = 0;
+        for case in table["cases"].as_array().unwrap() {
+            let what = case["name"].as_str().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let clock = ManualClock::at(seed["now"].as_str().unwrap());
+            let mut s = open(dir.path(), &clock);
+            let ids = parity_world(&mut s, seed);
+            for (i, step) in case["steps"].as_array().unwrap().iter().enumerate() {
+                let here = format!("{what}, step {i}");
+                if let Some(at) = step.get("at") {
+                    clock.set(at.as_str().unwrap());
+                }
+                let args = with_ids(&step["args"], &ids);
+                let arg = |k: &str| args[k].as_str().unwrap().to_owned();
+                let known: BTreeSet<String> = s.file().data.audit_log.keys().cloned().collect();
+                let outcome: Result<Option<usize>, CoreError> = match step["cmd"].as_str().unwrap()
+                {
+                    "set_task_archived" => s
+                        .set_task_archived(&arg("id"), args["archived"].as_bool().unwrap())
+                        .map(|()| None),
+                    "archive_tasks_before" => s.archive_tasks_before(&arg("before")).map(Some),
+                    "restore_task" => s.restore_task(&arg("id")).map(|()| None),
+                    "delete_task" => s.delete_task(&arg("id")).map(|()| None),
+                    "delete_draft" => s.delete_draft(&arg("id")).map(|()| None),
+                    "delete_project" => s.delete_project(&arg("id")).map(|()| None),
+                    "start_task" => s.start_task(&arg("id")).map(|_| None),
+                    "get_snapshot" => Ok(None),
+                    other => panic!("{here}: no command {other} in the replay"),
+                };
+                match (&outcome, step.get("error")) {
+                    (Ok(count), None) => {
+                        assert_eq!(step["ok"], json!(true), "{here}: succeeded");
+                        if let Some(want) = step.get("count") {
+                            assert_eq!(json!(count), *want, "{here}: count");
+                        }
+                    }
+                    (Err(e), Some(want)) => assert_eq!(
+                        json!({"code": e.code(), "message": e.to_string()}),
+                        *want,
+                        "{here}"
+                    ),
+                    (got, want) => panic!("{here}: got {got:?}, wanted {want:?}"),
+                }
+                if let Some(want) = step.get("audit") {
+                    let written: Vec<Value> = s
+                        .file()
+                        .data
+                        .audit_log
+                        .values()
+                        .filter(|e| !known.contains(&e.id))
+                        .map(|e| json!([e.entity, e.entity_id, e.action]))
+                        .collect();
+                    assert_eq!(json!(written), with_ids(want, &ids), "{here}: audit");
+                }
+                let snap = serde_json::to_value(s.snapshot()).unwrap();
+                let shown = |name: &str| {
+                    snap["tasks"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|x| x["id"] == json!(ids[name]))
+                        .cloned()
+                };
+                for (name, want) in step
+                    .get("live")
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flatten()
+                {
+                    assert_eq!(json!(shown(name).is_some()), *want, "{here}: {name} live");
+                }
+                for (name, want) in step
+                    .get("archived")
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flatten()
+                {
+                    let task = shown(name).unwrap_or_else(|| panic!("{here}: {name} not shown"));
+                    assert_eq!(task["archived"], *want, "{here}: {name} archived");
+                }
+                for (name, fields) in step
+                    .get("tasks")
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flatten()
+                {
+                    let task = shown(name).unwrap_or_else(|| panic!("{here}: {name} not shown"));
+                    for (field, want) in fields.as_object().unwrap() {
+                        assert_eq!(task[field], *want, "{here}: {name}.{field}");
+                    }
+                }
+                if let Some(want) = step.get("recentlyDeleted") {
+                    assert_eq!(
+                        snap["recentlyDeleted"],
+                        with_ids(want, &ids),
+                        "{here}: recentlyDeleted"
+                    );
+                }
+                steps += 1;
+            }
+        }
+        assert!(steps >= 40, "{steps} steps");
+    }
+
+    // ---- lastActiveAt, by the examples E1-E8 of the task list's ordering contract, which the IPC mock follows too
+
+    /// `hh:mm` on the day the examples happen, as the snapshot writes an instant.
+    fn hm(hhmm: &str) -> String {
+        format!("2026-03-02T{hhmm}:00Z")
+    }
+
+    fn ts(hhmm: &str) -> Ts {
+        Ts::parse(&hm(hhmm)).unwrap()
+    }
+
+    /// A project made the evening before, so that each step after it stamps at its own moment: the hybrid clock takes a
+    /// stamp past the wall clock only for a second commit within the same second. Timed runs `work`, with a heartbeat each
+    /// minute as while the app is in use: a jump with none reads as time away, saved just before a pause, which then
+    /// stamps a second later.
+    fn day_before(dir: &Path, clock: &ManualClock) -> (Service, String) {
+        clock.set("2026-03-01T18:00:00Z");
+        let mut s = open(dir, clock);
+        let p = s.create_project(&pinput("P")).unwrap();
+        (s, p)
+    }
+
+    /// Sets the clock to `hhmm` on that day, then takes the step.
+    fn at<T>(clock: &ManualClock, hhmm: &str, step: impl FnOnce() -> Result<T, CoreError>) -> T {
+        clock.set(&hm(hhmm));
+        step().unwrap()
+    }
+
+    /// The task's `lastActiveAt` as the front end reads it: always sent, an instant in UTC.
+    fn last_active(s: &Service, t: &str) -> String {
+        let snap = serde_json::to_value(s.snapshot()).unwrap();
+        let tasks = snap["tasks"].as_array().unwrap();
+        let task = tasks.iter().find(|x| x["id"] == t).unwrap();
+        task["lastActiveAt"].as_str().unwrap().to_owned()
+    }
+
+    fn by_hand(t: &str, from: &str, to: &str) -> ManualEntryInput {
+        ManualEntryInput {
+            task_id: t.to_owned(),
+            start: ts(from),
+            end: ts(to),
+            reason: String::new(),
+            subtask_id: None,
+            allow_overlap: false,
+        }
+    }
+
+    fn corrected(segment: &str, from: &str, to: &str) -> CorrectionInput {
+        CorrectionInput {
+            segment_id: segment.to_owned(),
+            start: ts(from),
+            end: ts(to),
+            reason: String::new(),
+            allow_overlap: false,
+        }
+    }
+
+    #[test]
+    fn e1_a_draft_was_last_active_when_it_was_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let (mut s, p) = day_before(dir.path(), &clock);
+        let t = at(&clock, "10:00", || s.create_task(&tinput("T", &p)));
+        clock.set(&hm("17:00"));
+        assert_eq!(last_active(&s, &t), hm("10:00"));
+    }
+
+    #[test]
+    fn e2_a_paused_task_was_last_active_when_it_was_paused() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let (mut s, p) = day_before(dir.path(), &clock);
+        let t = at(&clock, "09:00", || s.create_task(&tinput("T", &p)));
+        at(&clock, "09:05", || s.start_task(&t));
+        work(&mut s, &clock, 45);
+        s.pause_task(&t).unwrap();
+        clock.set(&hm("10:30"));
+        assert_eq!(last_active(&s, &t), hm("09:50"));
+    }
+
+    #[test]
+    fn e3_a_stop_while_paused_is_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let (mut s, p) = day_before(dir.path(), &clock);
+        let t = at(&clock, "09:00", || s.create_task(&tinput("T", &p)));
+        at(&clock, "09:05", || s.start_task(&t));
+        work(&mut s, &clock, 45);
+        s.pause_task(&t).unwrap();
+        at(&clock, "11:00", || s.stop_task(&t));
+        clock.set(&hm("12:00"));
+        assert_eq!(last_active(&s, &t), hm("11:00"));
+    }
+
+    #[test]
+    fn e4_a_draft_given_time_already_worked_was_active_when_the_time_was_added() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let (mut s, p) = day_before(dir.path(), &clock);
+        let t = at(&clock, "08:00", || s.create_task(&tinput("T", &p)));
+        at(&clock, "12:00", || {
+            s.add_draft_time(&by_hand(&t, "06:00", "07:30"), AfterDraftTime::Pause)
+        });
+        clock.set(&hm("13:00"));
+        assert_eq!(s.snapshot().tasks[0].state, TaskState::Paused);
+        assert_eq!(last_active(&s, &t), hm("12:00"));
+    }
+
+    /// An open segment counts up to where the snapshot ends it: now, for one running here.
+    #[test]
+    fn e5_a_task_running_here_is_active_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let (mut s, p) = day_before(dir.path(), &clock);
+        let t = at(&clock, "12:30", || s.create_task(&tinput("T", &p)));
+        at(&clock, "13:00", || s.start_task(&t));
+        clock.set(&hm("13:40"));
+        let snap = s.snapshot();
+        let task = snap.tasks.iter().find(|x| x.id == t).unwrap();
+        assert_eq!(task.last_active_at, snap.now);
+        assert_eq!(last_active(&s, &t), hm("13:40"));
+    }
+
+    /// One open on another computer counts up to that computer's last heartbeat, where the timeline ends it too.
+    #[test]
+    fn a_task_running_on_another_computer_is_active_up_to_its_last_heartbeat() {
+        let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let clock = ManualClock::at(T0);
+        let (mut owner, p) = day_before(there.path(), &clock);
+        let t = at(&clock, "12:30", || owner.create_task(&tinput("T", &p)));
+        at(&clock, "13:00", || owner.start_task(&t));
+        clock.set(&hm("13:40"));
+        let mut s = open(here.path(), &clock);
+        let studio = RemoteDevice {
+            name: "Studio".into(),
+            last_heartbeat: Some(ts("13:25")),
+            written_at: ts("13:25"),
+        };
+        let seen = BTreeMap::from([(owner.file().device_id.clone(), studio)]);
+        s.absorb_remote(&owner.file().data.clone(), seen, Vec::new());
+        let snap = s.snapshot();
+        let task = snap.tasks.iter().find(|x| x.id == t).unwrap();
+        assert_eq!(task.running_elsewhere.as_deref(), Some("Studio"));
+        let piece = snap.segments.iter().find(|x| x.task_id == t).unwrap();
+        assert_eq!(piece.provisional_end, Some(ts("13:25")));
+        assert_eq!(last_active(&s, &t), hm("13:25"));
+    }
+
+    /// Time counts by its corrected times: 09:00-10:00 entered by hand on a stopped task, then corrected to end at
+    /// 09:30. Entering time by hand and correcting it change no state, so nothing else is later.
+    #[test]
+    fn e6_corrected_time_counts_by_its_corrected_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let (mut s, p) = day_before(dir.path(), &clock);
+        let t = at(&clock, "07:00", || s.create_task(&tinput("T", &p)));
+        at(&clock, "08:00", || s.start_task(&t));
+        work(&mut s, &clock, 30);
+        s.stop_task(&t).unwrap();
+        let seg = at(&clock, "10:05", || {
+            s.add_manual_entry(&by_hand(&t, "09:00", "10:00"))
+        });
+        assert_eq!(last_active(&s, &t), hm("10:00"));
+        at(&clock, "10:10", || {
+            s.correct_segment(&corrected(&seg, "09:00", "09:30"))
+        });
+        clock.set(&hm("11:00"));
+        assert_eq!(last_active(&s, &t), hm("09:30"));
+    }
+
+    /// E6 read as a timed run 09:00-10:00: its pause at 10:00 is a state change, which correcting the time it closed
+    /// leaves as it was. The contract counts every state change, so 10:00 stands rather than 09:30.
+    #[test]
+    fn e6_timed_a_pause_is_still_activity_once_the_time_it_closed_is_corrected() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let (mut s, p) = day_before(dir.path(), &clock);
+        let t = at(&clock, "08:30", || s.create_task(&tinput("T", &p)));
+        at(&clock, "09:00", || s.start_task(&t));
+        work(&mut s, &clock, 60);
+        s.pause_task(&t).unwrap();
+        let seg = s.file().data.segments.keys().next().unwrap().clone();
+        at(&clock, "10:10", || {
+            s.correct_segment(&corrected(&seg, "09:00", "09:30"))
+        });
+        clock.set(&hm("11:00"));
+        let snap = s.snapshot();
+        let raw = snap.raw_segments.iter().find(|r| r.id == seg).unwrap();
+        assert_eq!((raw.end, raw.corrected), (Some(ts("09:30")), true));
+        assert_eq!(last_active(&s, &t), hm("10:00"));
+    }
+
+    #[test]
+    fn e7_voided_time_is_not_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let (mut s, p) = day_before(dir.path(), &clock);
+        let t = at(&clock, "07:00", || s.create_task(&tinput("T", &p)));
+        at(&clock, "08:00", || s.start_task(&t));
+        work(&mut s, &clock, 30);
+        s.stop_task(&t).unwrap();
+        let seg = at(&clock, "10:05", || {
+            s.add_manual_entry(&by_hand(&t, "09:00", "10:00"))
+        });
+        assert_eq!(last_active(&s, &t), hm("10:00"));
+        at(&clock, "10:06", || s.void_segment(&seg, "not worked"));
+        clock.set(&hm("11:00"));
+        assert_eq!(last_active(&s, &t), hm("08:30"));
+    }
+
+    /// Archiving is not activity, and neither is unarchiving, renaming, or deleting the task and restoring it.
+    #[test]
+    fn e8_archiving_unarchiving_renaming_and_restoring_are_not_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let (mut s, p) = day_before(dir.path(), &clock);
+        let t = at(&clock, "08:30", || s.create_task(&tinput("T", &p)));
+        at(&clock, "09:00", || s.start_task(&t));
+        work(&mut s, &clock, 60);
+        s.stop_task(&t).unwrap();
+        at(&clock, "15:00", || s.set_task_archived(&t, true));
+        assert_eq!(last_active(&s, &t), hm("10:00"));
+        at(&clock, "16:00", || s.set_task_archived(&t, false));
+        let renamed = TaskInput {
+            name: "Renamed".into(),
+            ..tinput("T", &p)
+        };
+        at(&clock, "16:30", || s.update_task(&t, &renamed));
+        at(&clock, "17:00", || s.delete_task(&t));
+        at(&clock, "17:30", || s.restore_task(&t));
+        clock.set(&hm("18:00"));
+        assert_eq!(last_active(&s, &t), hm("10:00"));
     }
 }

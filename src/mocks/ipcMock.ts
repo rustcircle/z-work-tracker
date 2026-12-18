@@ -14,6 +14,7 @@ import { capAtPauseRequest, computePieces, effective, projectFigures, summaryPre
 import { sameJson } from '../lib/sameJson';
 import type {
   AfterDraftTime,
+  ArchiveBeforeResult,
   AuditEntry,
   AutostartInfo,
   AutostartState,
@@ -24,6 +25,7 @@ import type {
   CopySource,
   CorrectionInput,
   DataCounts,
+  DeletedTask,
   ExportPeriod,
   ExportRequest,
   GapDecision,
@@ -106,12 +108,52 @@ export interface MockSubtaskTags {
   stamp: Stamp;
 }
 
-/** A task as the mock stores it. Subtask time, billed seconds and the like are derived at snapshot time. */
-export type MockTask = Omit<Task, 'tags' | 'activeSubtask' | 'subtasks' | 'billedSecs' | 'unbilledSecs' | 'thinkingSecs' | 'pauseSecs' | 'unconfirmedSecs'> &
-  Partial<Pick<Task, 'tags' | 'activeSubtask'>> & {
+/**
+ * A task as the mock stores it. Subtask time, billed seconds, `lastActiveAt` and the like are derived at snapshot time. `archived` may be left out
+ * (it reads false), as `tags` and `activeSubtask` may.
+ *
+ * The clocks below are the backend's (`Task` in model.rs), and none of them is part of the snapshot. Each is left out until the task has
+ * been through what sets it, as the backend leaves the key out of the file. `discarded` and `restoredStamp` are the pair that says whether a
+ * task deleted with its time is gone: it is discarded only while `discarded` is later than `restoredStamp` (`isDiscarded`). There is no
+ * `restored` flag.
+ */
+export type MockTask = Omit<Task, 'tags' | 'activeSubtask' | 'archived' | 'subtasks' | 'billedSecs' | 'unbilledSecs' | 'thinkingSecs' | 'pauseSecs' | 'unconfirmedSecs' | 'lastActiveAt'> &
+  Partial<Pick<Task, 'tags' | 'activeSubtask' | 'archived'>> & {
     /** Only overrides, by subtask id: left out while there are none, as the backend leaves the field out. Not part of the snapshot, which shows each item's `tags`. */
     subtaskTags?: Record<string, MockSubtaskTags>;
+    /**
+     * When its state last changed (`state_stamp`): set when the task is created and moved on by every start, pause, resume and stop (`setState`), as the
+     * backend does. A task a test or a seed wrote by hand has none, and its stop (`stoppedAt`) stands for it. It is one of the three things `lastActiveAt` is
+     * the latest of (`lastActiveOf`), and is not part of the snapshot.
+     */
+    stateStamp?: Stamp;
+    /** When `archived` last changed (`archivedStamp`). */
+    archivedStamp?: Stamp;
+    /** When it was last deleted, by `delete_draft` or `delete_task` (`deleted_stamp`), and moved on by a restore. */
+    deletedStamp?: Stamp;
+    /** When it was last deleted with its time (`discarded`, which never clears: a restore leaves it and sets `restoredStamp` after it). */
+    discarded?: Stamp;
+    /** When it was last restored after being deleted with its time (`restoredStamp`). */
+    restoredStamp?: Stamp;
   };
+
+/**
+ * A task that `delete_draft` or `delete_task` took out of the live records, with all that went with it. The backend leaves these records
+ * in the file, hidden by `Task::is_live`, so that `restore_task` can bring them back; here they are held apart, so that `tasks`,
+ * `segments` and the rest stay what is live and every view of them is as before. Nothing is ever removed from this list: after 32 days an
+ * entry is only left out of `recentlyDeleted`, and a restore is refused.
+ */
+export interface MockDeletedTask {
+  /** The task as it was, with its delete marker: `deletedStamp`, and `discarded` as well when it went with its time. */
+  task: MockTask & { deletedStamp: Stamp };
+  /** What was logged on it and goes with it. All empty for a draft. */
+  segments: MockSegment[];
+  gaps: IdleGap[];
+  pauses: BillablePause[];
+  pauseRequests: PauseRequest[];
+  /** The tasks that continued it, which show no link to it while it is gone (the backend derives that; here the link is cut and put back). */
+  continuedBy: string[];
+}
 
 export type { MockSegment };
 
@@ -143,6 +185,8 @@ export interface MockState {
   now: number;
   projects: MockProject[];
   tasks: MockTask[];
+  /** What `delete_draft` and `delete_task` took out of `tasks` and the lists that follow, for `restore_task` (see `MockDeletedTask`). A backup holds it too. */
+  deletedTasks: MockDeletedTask[];
   /** Recorded segments with their corrections. The snapshot's `segments` are pieces computed from these. */
   segments: MockSegment[];
   gaps: IdleGap[];
@@ -246,6 +290,7 @@ export function emptyState(now = '2026-10-31T12:00:00Z'): MockState {
     now: parseIso(now),
     projects: [],
     tasks: [],
+    deletedTasks: [],
     segments: [],
     gaps: [],
     pauses: [],
@@ -497,7 +542,7 @@ function closeAllAndPause(s: MockState, reason: PauseReason): string[] {
   for (const t of s.tasks) {
     if (t.state === 'running' && !t.runningElsewhere) {
       closeOwn(s, t.id);
-      setState(t, 'paused', reason);
+      setState(s, t, 'paused', reason);
       names.push(t.name);
     }
   }
@@ -641,6 +686,36 @@ function resolveColor(s: MockState, wanted: string, taken: readonly string[], un
 /** Tags are a set: their order is no change. */
 const sameTags = (a: string[], b: string[]): boolean => a.length === b.length && a.every((t) => b.includes(t));
 
+/**
+ * `last_active_at` of every live task, by id, in seconds: the latest of
+ *  - when it was created,
+ *  - when its state last changed (`stateStamp`: a start, pause, resume, stop, or the pause that time added to a draft puts it in), and
+ *  - the start and the end of each of its segments that still counts, as corrected. A voided one counts for nothing, and one still open ends
+ *    where the snapshot ends open time (`endOf`): now on this computer, the last heartbeat on another.
+ * Archiving, restoring, editing and billing are none of these, so none of them moves it. A task with no `stateStamp` (one a test or a seed wrote
+ * by hand) has its stop standing for the last change of state, which is the instant the backend stamps with it.
+ */
+function lastActiveOf(s: MockState): Map<string, number> {
+  const open = endOf(s);
+  const latest = new Map<string, number>();
+  const raise = (taskId: string, sec: number): void => {
+    const known = latest.get(taskId);
+    if (known === undefined || sec > known) latest.set(taskId, sec);
+  };
+  for (const t of s.tasks) {
+    raise(t.id, parseIso(t.createdAt));
+    const changed = t.stateStamp?.at ?? t.stoppedAt;
+    if (changed !== null) raise(t.id, parseIso(changed));
+  }
+  for (const seg of s.segments) {
+    const eff = effective(seg);
+    if (eff === null || !latest.has(seg.taskId)) continue;
+    raise(seg.taskId, eff[0]);
+    raise(seg.taskId, eff[1] ?? open(seg));
+  }
+  return latest;
+}
+
 /** A read gives the revision as it is. Anything else counts as a write, which is the only thing that raises it in the backend. */
 function snapshot(s: MockState, read = false): Snapshot {
   // A summary counts as a task here, as in the backend: it names its project, and a delete can leave it the last thing that does.
@@ -650,6 +725,7 @@ function snapshot(s: MockState, read = false): Snapshot {
   const billed = billedSets(s);
   const totals = taskTotals(all, billed.segments, billed.pauses);
   const unconfirmed = unconfirmedSecs(s.gaps.filter((g) => input.liveTasks.has(g.taskId)));
+  const lastActive = lastActiveOf(s);
   const figures = projectFigures(billingData(s), input, s.systemZone, endOf(s));
   const segments = all
     .map((p) => ({
@@ -699,7 +775,8 @@ function snapshot(s: MockState, read = false): Snapshot {
       feeCurrency: p.feeCurrency ?? null,
       figures: figures.get(p.id) ?? { exactSecs: 0, pauseSecs: 0, billableSecs: 0, thinkingSecs: 0, effectiveHourlyCents: null, timeValueCents: {}, budget: null },
     })),
-    tasks: s.tasks.map(({ subtaskTags, ...t }) => {
+    tasks: s.tasks.map((stored) => {
+      const t = withoutBookkeeping(stored);
       const tt = totals.get(t.id);
       return {
         ...t,
@@ -711,15 +788,18 @@ function snapshot(s: MockState, read = false): Snapshot {
           checked: i.checked,
           secs: tt?.subtaskSecs.get(i.id) ?? 0,
           // What the editor shows: the stored list cut to the task's tags, or null for "Same as task".
-          tags: shownTags(t.tags ?? [], subtaskTags?.[i.id]?.tags),
+          tags: shownTags(t.tags ?? [], stored.subtaskTags?.[i.id]?.tags),
         })),
         billedSecs: tt?.billedSecs ?? 0,
         unbilledSecs: tt?.unbilledSecs ?? 0,
         thinkingSecs: tt?.thinkingSecs ?? 0,
         pauseSecs: tt?.pauseSecs ?? 0,
         unconfirmedSecs: unconfirmed.get(t.id) ?? 0,
+        archived: t.archived ?? false,
+        lastActiveAt: toIso(lastActive.get(t.id) ?? parseIso(t.createdAt)),
       };
     }),
+    recentlyDeleted: recentlyDeleted(s),
     segments,
     shifts: s.shifts.filter((x) => !x.deleted),
     rates: s.rates.filter((x) => !x.deleted),
@@ -763,6 +843,69 @@ const stamp = (s: MockState) => ({ at: toIso(s.now), by: DEVICE_ID });
 
 /** A stamp later than `old`, as the backend's clock makes one: now, or a second past the old one if that is not yet later. */
 const stampAfter = (s: MockState, old: Stamp): Stamp => ({ at: toIso(Math.max(s.now, parseIso(old.at) + 1)), by: DEVICE_ID });
+
+/** The clock of a record never changed: older than any other, as the starter tags' is. */
+const NEVER: Stamp = { at: '0001-01-01T00:00:00Z', by: '' };
+
+/** How stamps order: the later instant is the later stamp, and for the same instant the greater device id. */
+function stampLess(a: Stamp, b: Stamp): boolean {
+  const x = parseIso(a.at);
+  const y = parseIso(b.at);
+  return x < y || (x === y && a.by < b.by);
+}
+
+const later = (a: Stamp, b: Stamp | undefined): Stamp => (b !== undefined && stampLess(a, b) ? b : a);
+
+/**
+ * `Task::is_discarded`: the task was deleted with its time and not restored since. `discarded` never clears, so a restore sets
+ * `restoredStamp` after it, and a delete after that sets a later `discarded`: whichever of the two is later decides.
+ */
+export function isDiscarded(t: MockTask): t is MockTask & { discarded: Stamp } {
+  return t.discarded !== undefined && (t.restoredStamp === undefined || stampLess(t.restoredStamp, t.discarded));
+}
+
+/** A stored task as the snapshot shows it: its clocks and the subtasks' own tags stay in the file, as the backend never sends them. */
+function withoutBookkeeping(stored: MockTask): MockTask {
+  const shown = { ...stored };
+  delete shown.subtaskTags;
+  delete shown.stateStamp;
+  delete shown.archivedStamp;
+  delete shown.deletedStamp;
+  delete shown.discarded;
+  delete shown.restoredStamp;
+  return shown;
+}
+
+/** A deletion is listed in `recentlyDeleted`, and can be restored, while it is no more than this old. Nothing is purged after it. */
+export const RECENTLY_DELETED_DAYS = 32;
+const RECENTLY_DELETED_SECS = RECENTLY_DELETED_DAYS * 86_400;
+
+/** The instant a deletion counts from: `discarded` for a task deleted with its time, the delete marker for a draft. */
+const deletedAtOf = (t: MockDeletedTask['task']): Stamp => (isDiscarded(t) ? t.discarded : t.deletedStamp);
+
+/** The seconds logged on a deleted task, as its segments count: corrections applied, voided ones out, and one open on another computer up to the last moment known. A draft holds none. */
+function loggedSecsOf(s: MockState, d: MockDeletedTask): number {
+  let secs = 0;
+  for (const seg of d.segments) {
+    const eff = effective(seg);
+    if (eff === null) continue;
+    const end = eff[1] ?? capAtPauseRequest(seg.provisionalEnd ? parseIso(seg.provisionalEnd) : s.now, seg, d.pauseRequests, DEVICE_ID);
+    secs += Math.max(end - eff[0], 0);
+  }
+  return secs;
+}
+
+/** `Snapshot.recentlyDeleted`: the deletions of the last 32 days, newest first and by id for the same instant. A task deleted with its time says how much time comes back. */
+function recentlyDeleted(s: MockState): DeletedTask[] {
+  const listed: DeletedTask[] = [];
+  for (const d of s.deletedTasks) {
+    const at = deletedAtOf(d.task).at;
+    if (s.now - parseIso(at) > RECENTLY_DELETED_SECS) continue;
+    const withTime = isDiscarded(d.task);
+    listed.push({ id: d.task.id, name: d.task.name, projectId: d.task.projectId, deletedAt: at, kind: withTime ? 'withTime' : 'draft', loggedSecs: loggedSecsOf(s, d) });
+  }
+  return listed.sort((a, b) => parseIso(b.deletedAt) - parseIso(a.deletedAt) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
 
 /** `validate.rs`: a subtask id that can carry tags of its own is one a description may hold, and a task has at most this many such entries. */
 const MAX_SUBTASK_ID_BYTES = 64;
@@ -848,13 +991,20 @@ function closeOwn(s: MockState, taskId: string): void {
   }
 }
 
-function setState(t: MockTask, state: TaskState, reason: PauseReason | null): void {
+/** `Shared::set_state`: the state and why, and the state's own clock moves on past the one it had (`ctx.next`: now, or a second after the old stamp if that is not yet later). */
+function setState(s: MockState, t: MockTask, state: TaskState, reason: PauseReason | null): void {
   t.state = state;
   t.pauseReason = reason;
+  t.stateStamp = stampAfter(s, t.stateStamp ?? NEVER);
 }
+
+/** What starting, resuming or continuing an archived task is refused with (`conflict`). */
+const ARCHIVED_TASK = 'this task is archived; unarchive it first';
 
 function begin(s: MockState, id: string, required: TaskState, action: string) {
   const t = task(s, id);
+  // First of all, whatever the task's state: it is unarchiving that it needs (an archived task is never a draft, so a start gets no further either).
+  if (t.archived) throw err('conflict', ARCHIVED_TASK);
   if (t.state !== required) throw err('illegal_transition', `cannot ${action} a task that is ${t.state}`);
   if (!t.name.trim()) throw err('validation', 'Task name is required');
   const project = s.projects.find((p) => p.id === t.projectId);
@@ -866,13 +1016,13 @@ function begin(s: MockState, id: string, required: TaskState, action: string) {
   for (const other of s.tasks) {
     if (other.id !== id && other.state === 'running' && !other.runningElsewhere) {
       closeOwn(s, other.id);
-      setState(other, 'paused', { kind: 'autoPaused', byTaskId: id });
+      setState(s, other, 'paused', { kind: 'autoPaused', byTaskId: id });
       autoPausedTaskId = other.id;
       autoPausedTaskName = other.name;
     }
   }
   s.segments.push({ id: newId(s, 'seg'), taskId: id, deviceId: DEVICE_ID, start: toIso(s.now), end: null, provisionalEnd: null, subtaskId: t.activeSubtask ?? null });
-  setState(t, 'running', null);
+  setState(s, t, 'running', null);
   s.warm = true;
   s.lastWorked = id;
   return { autoPausedTaskId, autoPausedTaskName, snapshot: snapshot(s) };
@@ -1026,7 +1176,7 @@ function checkSummaryRequest(s: MockState, req: SummaryRequest): void {
  * the theme and how many backups to keep, sync folders, the device prefix, the reference marks, and the audit
  * log, which only grows (the backup's copy is still written, and merged in).
  */
-const dataKeys = ['projects', 'tasks', 'segments', 'gaps', 'pauses', 'tags', 'templates', 'summaries', 'rates', 'rounding', 'shifts', 'settings', 'audit'] as const;
+const dataKeys = ['projects', 'tasks', 'deletedTasks', 'segments', 'gaps', 'pauses', 'tags', 'templates', 'summaries', 'rates', 'rounding', 'shifts', 'settings', 'audit'] as const;
 export const captureData = (s: MockState): string => JSON.stringify({ ...Object.fromEntries(dataKeys.map((k) => [k, s[k]])), heartbeat: s.now });
 
 type Captured = Pick<MockState, (typeof dataKeys)[number]> & { heartbeat?: number };
@@ -1061,7 +1211,7 @@ function closeBackupRunning(s: MockState, heartbeat: number | null): string[] {
     const t = s.tasks.find((x) => x.id === seg.taskId);
     if (!t) continue;
     const stillOpen = s.segments.some((x) => x.taskId === t.id && x.end === null);
-    if (t.state === 'running' && !stillOpen) setState(t, 'paused', { kind: 'backupRestored' });
+    if (t.state === 'running' && !stillOpen) setState(s, t, 'paused', { kind: 'backupRestored' });
     names.push(t.name);
   }
   return names;
@@ -1115,8 +1265,9 @@ export function summariesListing(s: MockState, taskId: string): string[] {
  * `Shared::delete_task`: a task of any state goes with everything logged on it, from every view, unless a timer of it
  * is open on this device or its time is on a live billing summary. A timer open on another of the person's computers
  * doesn't stop it, with a request to pause it or without: that computer stops it when it next syncs, which the mock
- * doesn't model. The backend keeps the records in the file, hidden, so that a backup can bring them back and time that
- * arrives later stays hidden. Here they are simply dropped, and a backup the mock holds still has them.
+ * doesn't model. The backend keeps the records in the file, hidden, so that `restore_task` or a backup can bring them back and
+ * time that arrives later stays hidden. Here they are taken out of every list and held in `deletedTasks`, with the task marked
+ * `discarded`, and a backup the mock holds still has them.
  */
 function deleteTask(s: MockState, id: string): void {
   const t = task(s, id);
@@ -1139,6 +1290,17 @@ function deleteTask(s: MockState, id: string): void {
     },
     null,
   );
+  // `deleted_stamp` and `discarded` are one stamp, later than any the task has had, so a delete after a restore beats its `restoredStamp`.
+  const at = stampAfter(s, t.deletedStamp ?? NEVER);
+  const continuedBy = s.tasks.filter((x) => x.continuedFrom === id).map((x) => x.id);
+  s.deletedTasks.push({
+    task: Object.assign(t, { deletedStamp: at, discarded: at }),
+    segments: s.segments.filter((x) => x.taskId === id),
+    gaps: s.gaps.filter((g) => g.taskId === id),
+    pauses: s.pauses.filter((p) => p.taskId === id),
+    pauseRequests: s.pauseRequests.filter((q) => q.taskId === id),
+    continuedBy,
+  });
   s.tasks = s.tasks.filter((x) => x.id !== id);
   s.segments = s.segments.filter((x) => x.taskId !== id);
   s.gaps = s.gaps.filter((g) => g.taskId !== id);
@@ -1147,6 +1309,139 @@ function deleteTask(s: MockState, id: string): void {
   delete s.drafts[id];
   // Tasks continued from it stay, without the link: a task deleted with its time leaves no trace, not even "an earlier task".
   for (const other of s.tasks) if (other.continuedFrom === id) other.continuedFrom = null;
+}
+
+/**
+ * `Shared::restore_task`: a task deleted in the last 32 days comes back as it was, and what was logged on it counts again. A draft comes
+ * back by its delete marker moving on (`deleted=false` with a newer stamp); a task deleted with its time also gets a `restoredStamp`
+ * later than its `discarded`, which is what lifts the discard. Refused when the task isn't deleted, when the deletion is older than 32
+ * days and when its project is gone. An archived project is no reason: the task is there, and starting it waits for the project, as any
+ * task of it does.
+ */
+function restoreTask(s: MockState, id: string): void {
+  const entry = s.deletedTasks.find((d) => d.task.id === id);
+  if (!entry) {
+    if (s.tasks.some((t) => t.id === id)) throw err('conflict', "this task isn't deleted");
+    throw err('not_found', 'task not found');
+  }
+  const t = entry.task;
+  if (s.now - parseIso(deletedAtOf(t).at) > RECENTLY_DELETED_SECS) throw err('conflict', 'deleted more than 32 days ago; restore a backup instead');
+  const project = s.projects.find((p) => p.id === t.projectId);
+  if (!project) throw err('conflict', "its project was deleted; this task can't be restored");
+  if (isDiscarded(t)) t.restoredStamp = stampAfter(s, later(t.discarded, t.restoredStamp));
+  t.deletedStamp = stampAfter(s, t.deletedStamp);
+  s.deletedTasks = s.deletedTasks.filter((d) => d !== entry);
+  s.tasks.push(t);
+  s.segments.push(...entry.segments);
+  s.gaps.push(...entry.gaps);
+  s.pauses.push(...entry.pauses);
+  s.pauseRequests.push(...entry.pauseRequests);
+  // The tasks that continued it show the link again.
+  for (const other of s.tasks) if (other.continuedFrom === null && entry.continuedBy.includes(other.id)) other.continuedFrom = id;
+  addAudit(s, 'task', id, 'restore', '', null, {
+    name: t.name,
+    project: project.name,
+    state: t.state,
+    segments: entry.segments.length,
+    pauses: entry.pauses.filter((p) => !p.deleted).length,
+  });
+}
+
+/**
+ * `Shared::set_task_archived`: archives a task, or puts it back, and nothing else about it changes. A draft is refused whichever way (it is
+ * deleted instead), a running task is refused for archiving (not for unarchiving), a stopped or paused task is not. Setting what the task
+ * already is writes nothing: no new stamp and no audit entry.
+ */
+function setTaskArchived(s: MockState, id: string, archived: boolean): void {
+  const t = task(s, id);
+  if (t.state === 'draft') throw err('conflict', "a draft can't be archived; delete the draft instead");
+  if (archived && t.state === 'running') throw err('conflict', 'this task is running; pause or stop it before archiving it');
+  if ((t.archived ?? false) === archived) return;
+  t.archived = archived;
+  t.archivedStamp = t.archivedStamp === undefined ? stamp(s) : stampAfter(s, t.archivedStamp);
+  addAudit(s, 'task', id, archived ? 'archive' : 'unarchive', '', { archived: !archived }, { archived });
+}
+
+/** When a stopped task was last worked: its stop, or the end of the latest time that counts on it if that is later. Null for a task with neither. */
+function lastWorkedAt(s: MockState, t: MockTask): number | null {
+  let last = t.stoppedAt === null ? null : parseIso(t.stoppedAt);
+  for (const seg of s.segments) {
+    if (seg.taskId !== t.id) continue;
+    const eff = effective(seg);
+    if (eff === null) continue;
+    const end = eff[1] ?? endOf(s)(seg);
+    if (last === null || end > last) last = end;
+  }
+  return last;
+}
+
+/** `Ts::MIN` and `Ts::MAX`: 0000-01-01T00:00:00Z and 9999-12-31T23:59:59Z, the instants the backend can write and read. */
+const TS_MIN = -62_167_219_200;
+const TS_MAX = 253_402_300_799;
+const RFC_3339 = /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|([+\-\u2212])(\d{2}):(\d{2}))$/;
+
+/**
+ * `Ts::parse`, which reads the `before` of `archive_tasks_before`: RFC 3339 and nothing else, as chrono's `parse_from_rfc3339` takes it. A date
+ * that exists, `T`, `t` or a space between it and the time, any fraction of a second (cut off), `Z`, `z` or an offset of `±hh:mm` up to 23:59,
+ * and the result inside `TS_MIN`..`TS_MAX`. A leap second counts as :59. `Date.parse`, which `parseIso` is, also takes `2026-03-10`, a time with
+ * no offset and `March 10, 2026`, which the backend refuses. Seconds since the epoch, or NaN for anything else (a missing value included).
+ */
+function parseRfc3339(raw: unknown): number {
+  const m = typeof raw === 'string' ? RFC_3339.exec(raw) : null;
+  if (m === null) return NaN;
+  const n = (i: number): number => Number(m[i]);
+  const day = new Date(0);
+  day.setUTCFullYear(n(1), n(2) - 1, n(3));
+  if (day.getUTCFullYear() !== n(1) || day.getUTCMonth() !== n(2) - 1 || day.getUTCDate() !== n(3)) return NaN;
+  if (n(4) > 23 || n(5) > 59 || n(6) > 60) return NaN;
+  const east = m[7] === undefined ? 0 : (m[7] === '+' ? 1 : -1) * (n(8) * 3_600 + n(9) * 60);
+  if (m[7] !== undefined && (n(8) > 23 || n(9) > 59)) return NaN;
+  const at = day.getTime() / 1_000 + n(4) * 3_600 + n(5) * 60 + Math.min(n(6), 59) - east;
+  return at >= TS_MIN && at <= TS_MAX ? at : NaN;
+}
+
+/**
+ * How much of a bulk archive's audit entry the task ids may fill (`BULK_ARCHIVE_IDS_BYTES`): every device leaves out an entry of 64 KiB or
+ * more, so the list stops 1 KiB short of that, and the entry's `count` has them all.
+ */
+const BULK_ARCHIVE_IDS_BYTES = 64 * 1024 - 1_024;
+
+/** `first_ids_that_fit`: the first of `ids` whose JSON list, brackets and commas included, takes at most `budget` bytes. */
+function firstIdsThatFit(ids: readonly string[], budget: number): string[] {
+  let room = Math.max(budget - 2, 0);
+  const fit: string[] = [];
+  for (const id of ids) {
+    const len = new TextEncoder().encode(JSON.stringify(id)).length + 1;
+    if (len > room) break;
+    room -= len;
+    fit.push(id);
+  }
+  return fit;
+}
+
+/**
+ * `Shared::archive_tasks_before`: archives every stopped, unarchived task whose last work, `lastWorkedAt`, is before `before`: the instant
+ * the page works out as the local midnight of the day the user chose. The instant itself does not qualify. One change, with one audit
+ * entry when anything was archived and none when nothing was. Returns the count. The entry says the instant in UTC and lists the tasks by
+ * id, as many as fit (`firstIdsThatFit`).
+ */
+function archiveTasksBefore(s: MockState, before: unknown): number {
+  const cutoff = parseRfc3339(before);
+  if (Number.isNaN(cutoff)) throw err('validation', 'the date is not a valid time');
+  const due = s.tasks.filter((t) => {
+    if (t.state !== 'stopped' || t.archived) return false;
+    const last = lastWorkedAt(s, t);
+    return last !== null && last < cutoff;
+  });
+  for (const t of due) {
+    t.archived = true;
+    t.archivedStamp = t.archivedStamp === undefined ? stamp(s) : stampAfter(s, t.archivedStamp);
+  }
+  if (due.length > 0) {
+    const ids = due.map((t) => t.id).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    addAudit(s, 'task', '', 'archive', '', null, { archivedBefore: toIso(cutoff), count: due.length, taskIds: firstIdsThatFit(ids, BULK_ARCHIVE_IDS_BYTES) });
+  }
+  return due.length;
 }
 
 function phase2(s: MockState, cmd: string, a: Record<string, unknown>): unknown {
@@ -1182,9 +1477,9 @@ function phase2(s: MockState, cmd: string, a: Record<string, unknown>): unknown 
       s.segments.push(seg);
       addAudit(s, 'segment', id, 'manualEntry', reason, null, segJson(seg));
       if (then === 'start') return { id, ...begin(s, t.id, 'draft', 'start') };
-      setState(t, 'paused', { kind: 'user' });
+      setState(s, t, 'paused', { kind: 'user' });
       if (then === 'finish') {
-        setState(t, 'stopped', null);
+        setState(s, t, 'stopped', null);
         t.stoppedAt = toIso(s.now);
       }
       return { id, autoPausedTaskId: null, autoPausedTaskName: null, snapshot: snapshot(s) };
@@ -1492,7 +1787,7 @@ export const PACKAGED_NO_FOLDER_WARNING =
  */
 export const READ_ONLY_BLOCKED: ReadonlySet<string> = new Set([
   'create_project', 'update_project', 'set_project_archived', 'delete_project',
-  'create_task', 'update_task', 'patch_task', 'delete_draft', 'delete_task', 'start_task', 'resume_task', 'pause_task', 'stop_task',
+  'create_task', 'update_task', 'patch_task', 'delete_draft', 'delete_task', 'restore_task', 'set_task_archived', 'archive_tasks_before', 'start_task', 'resume_task', 'pause_task', 'stop_task',
   'save_shift', 'delete_shift', 'revert_shift_version', 'set_rate', 'delete_rate_version', 'set_rounding', 'delete_rounding', 'set_setting',
   'add_manual_entry', 'add_draft_time', 'correct_segment', 'void_segment', 'restore_segment', 'settle_lost_segment',
   'decide_gap', 'mark_billable_pause', 'unmark_billable_pause', 'set_active_subtask', 'set_subtask_tags',
@@ -1627,7 +1922,7 @@ function endRunningElsewhere(s: MockState, taskId: string): void {
   const t = s.tasks.find((x) => x.id === taskId);
   if (!t || s.segments.some((x) => x.taskId === taskId && isOpen(x))) return;
   t.runningElsewhere = null;
-  if (t.state === 'running') setState(t, 'paused', { kind: 'syncReconciled' });
+  if (t.state === 'running') setState(s, t, 'paused', { kind: 'syncReconciled' });
 }
 
 function leaseTakeOver(s: MockState, expected: TakeOverExpected | undefined, mode: TakeOverMode): TakeOverResult {
@@ -2064,10 +2359,12 @@ function dispatch(s: MockState, cmd: string, a: Record<string, unknown>): unknow
       if (!input.projectId) throw err('validation', 'Project is required');
       if (!s.projects.some((p) => p.id === input.projectId)) throw err('not_found', 'project not found');
       checkTagIds(s, input.tags ?? []);
+      // A task that continues an archived one is refused: it would carry on work that is put away. Unarchive the earlier task first.
+      if (input.continuedFrom && s.tasks.some((t) => t.id === input.continuedFrom && t.archived)) throw err('conflict', ARCHIVED_TASK);
       const id = newId(s, 'task');
       s.tasks.push({
         id, name, projectId: input.projectId, description: assignSubtaskIds(input.description, undefined, () => newId(s, 'sub')), state: 'draft',
-        pauseReason: null, createdAt: toIso(s.now), stoppedAt: null, runningElsewhere: null,
+        pauseReason: null, createdAt: toIso(s.now), stateStamp: stamp(s), stoppedAt: null, runningElsewhere: null,
         continuedFrom: input.continuedFrom ?? null, tags: input.tags ?? [], activeSubtask: null,
       });
       return { id, snapshot: snapshot(s) };
@@ -2123,13 +2420,26 @@ function dispatch(s: MockState, cmd: string, a: Record<string, unknown>): unknow
       return reply;
     }
     case 'delete_draft': {
-      if (task(s, a.id as string).state !== 'draft') throw err('conflict', 'only a draft can be deleted');
-      s.tasks = s.tasks.filter((t) => t.id !== a.id);
+      const t = task(s, a.id as string);
+      if (t.state !== 'draft') throw err('conflict', 'only a draft can be deleted');
+      // Only the delete marker moves, as in the backend: a draft is not `discarded`, and a restore only moves the marker back.
+      s.deletedTasks.push({ task: Object.assign(t, { deletedStamp: stampAfter(s, t.deletedStamp ?? NEVER) }), segments: [], gaps: [], pauses: [], pauseRequests: [], continuedBy: [] });
+      s.tasks = s.tasks.filter((x) => x.id !== t.id);
       return snapshot(s);
     }
     case 'delete_task':
       deleteTask(s, a.id as string);
       return snapshot(s);
+    case 'restore_task':
+      restoreTask(s, a.id as string);
+      return snapshot(s);
+    case 'set_task_archived':
+      setTaskArchived(s, a.id as string, a.archived as boolean);
+      return snapshot(s);
+    case 'archive_tasks_before': {
+      const count = archiveTasksBefore(s, a.before);
+      return { snapshot: snapshot(s), count } satisfies ArchiveBeforeResult;
+    }
     case 'start_task':
       return begin(s, a.id as string, 'draft', 'start');
     case 'resume_task':
@@ -2140,14 +2450,14 @@ function dispatch(s: MockState, cmd: string, a: Record<string, unknown>): unknow
       if (t.state !== 'running') throw err('illegal_transition', `cannot pause a task that is ${t.state}`);
       if (t.runningElsewhere) throw err('running_elsewhere', `this task is running on another device (${t.runningElsewhere}); pause it there`);
       closeOwn(s, t.id);
-      setState(t, 'paused', { kind: 'user' });
+      setState(s, t, 'paused', { kind: 'user' });
       return snapshot(s);
     }
     case 'stop_task': {
       const t = task(s, a.id as string);
       if (t.state !== 'running' && t.state !== 'paused') throw err('illegal_transition', `cannot stop a task that is ${t.state}`);
       closeOwn(s, t.id);
-      setState(t, 'stopped', null);
+      setState(s, t, 'stopped', null);
       t.stoppedAt = toIso(s.now);
       return snapshot(s);
     }

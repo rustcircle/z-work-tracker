@@ -1,6 +1,6 @@
 # Microsoft Store listing notes
 
-Text to paste into Partner Center for zWorkTracker, and what to check first. It is written for version 1.4.0, the first version planned for the Store.
+Text to paste into Partner Center for zWorkTracker, and what to check first. It was first written for version 1.4.0, the first version planned for the Store. The What's new text is now for version 1.6.0, the one being packaged; the text written for 1.4.0 stays under it.
 
 **Before you paste anything:**
 
@@ -55,7 +55,21 @@ Use this where Partner Center asks for a short summary (about 200 characters is 
 
 ## What's new in this version
 
-Use this where Partner Center asks for "What's new in this version" (1.4.0). It is plain text, well under the 1,500 characters the field allows:
+Use this where Partner Center asks for "What's new in this version" (1.6.0). It is plain text, well under the 1,500 characters the field allows (about 1,200 here):
+
+> Archive tasks you are done with. Press Archive on the card of a stopped or paused task and it moves to the Archived section at the bottom of the task list. Its time still counts on the Timeline, in Analysis, in Billing and in exports, and Unarchive puts it back. Archive old tasks... archives every stopped task you have not worked on since a day you choose.
+>
+> Get back a task you deleted. Settings > Recently deleted lists the tasks and drafts you deleted in the last 32 days, and Restore brings one back with all the time logged on it.
+>
+> The task you worked on last comes first. In the task list and in the Analysis task menu, the running task is on top, then the tasks by how recently they were active.
+>
+> Right amounts for time already worked. A project's first price now also covers the time before it, so 1.5 hours at 28 $ an hour show $42.00 on the Timeline, in Billing, in Analysis and in exports. Billing summaries made before keep the amounts they were made with.
+>
+> A computer still on 1.5 can share the same sync folder: it does not show archiving, and it keeps a task that was deleted with its time and then restored hidden until it is updated. Your 1.6 computers keep their archives and restores.
+
+Each line describes something the 1.6.0 build does, and a test covers it: the component and Playwright tests for archiving (`src/features/tasks/archive.test.tsx`, `e2e/task-archive.spec.ts`), for Recently deleted (`src/features/settings/recentlyDeleted.test.tsx`, `e2e/recently-deleted.spec.ts`) and for the order of the task list and the Analysis task menu (`src/features/tasks/railOrder.test.tsx`, `src/features/analysis/taskMenuOrder.test.tsx`); the first-price tests (`src/features/projects/firstPrice.test.tsx`, `src/features/timeline/firstPriceTimeline.test.tsx`) and the billing fixtures that the app and its core both replay; the core's test that an issued summary keeps its total; and the core's tests of a folder shared with a 1.5 computer. The two figures it names are pinned too: 32 days to the second in the core and in the Recently deleted tests, and 1.5 hours at 28 $ an hour making $42.00 in the Timeline test. None of it has run on real Windows yet (see the README's Known limitations).
+
+**Earlier text, for 1.4.0** (kept in case a version with those changes is submitted first; it is not for the 1.6.0 package):
 
 > Tags for subtasks. A subtask can now count under some of its task's tags instead of all of them. On a task card, press the tags button on the subtask's row and tick the tags it should count under. Select all and Deselect all tick or untick every tag at once, and Same as task puts it back. Analysis, the tag filter, the Tags view of Share of time and the Tags sheet of the Excel export count each subtask's time under its own tags.
 >
@@ -134,7 +148,7 @@ Put the first four in the description or in the Additional information section. 
 | Website | The project page, if you want it public |
 | Support contact | pmrj@rustcircle.com |
 | Privacy policy URL | **You need to provide this:** a public page with the text below |
-| Screenshots | `~/msix-build/store-listing-screenshots-1.5.0/`: ten 1920x1080 PNGs of sample data, made by `ZWT_STORE_SHOTS=1 pnpm exec playwright test e2e/store-shots.spec.ts`. Retake them if the UI changes |
+| Screenshots | `~/msix-build/store-listing-screenshots-1.6.0/`: ten 1920x1080 PNGs of sample data, made by `ZWT_STORE_SHOTS=1 pnpm exec playwright test e2e/store-shots.spec.ts`. Retake them if the UI changes |
 | Notes for certification | See below |
 
 ## Privacy policy draft

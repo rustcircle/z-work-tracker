@@ -27,7 +27,9 @@ const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
 const mouse = (): User => userEvent.setup({ advanceTimers: vi.advanceTimersByTime.bind(vi) });
 
 const REVIEW = 'Delete this task?';
-const FINAL = (name: string) => `Delete “${name}” for good?`;
+const FINAL = (name: string) => `Delete “${name}”?`;
+/** Where both dialogs say a deleted task comes back from: the section lists it, and the backend restores it, for 32 days. */
+const RESTORE_FROM = 'Settings > Recently deleted for 32 days';
 const ALL_RETRIES_MS = 70_000;
 
 beforeEach(() => {
@@ -152,21 +154,25 @@ describe('the review', () => {
     expect(within(figures).queryByText('Unconfirmed')).toBeNull();
     expect(dialog).toHaveTextContent("This removes the whole task and all its time, not only one day's entry.");
     expect(dialog).toHaveTextContent('It goes from the Timeline, Analysis, billing, budgets and exports.');
-    expect(dialog).toHaveTextContent("This can't be undone in the app. The only way back is to restore a backup made before the delete (Settings, Backups)");
+    expect(dialog).toHaveTextContent(`You can restore the task, with all its time, from ${RESTORE_FROM}. After 32 days, the only way back is a backup made before the delete (Settings, Backups), which rolls back everything else since then too.`);
+    expect(dialog).not.toHaveTextContent('With sync on');
+    expect(dialog.textContent).not.toMatch(/undone|for good|permanent/i);
     expect(button(dialog, 'Keep it')).toHaveFocus();
     expect(button(dialog, 'Continue')).toBeInTheDocument();
     expect(calls('delete_task')).toHaveLength(0);
   });
 
-  it('with sync on says it cannot be undone, reaches the other PCs, and that a restored backup only holds until the next sync', async () => {
+  it('with sync on says the task can be restored for 32 days, that the delete and a restore reach the other PCs, and that a restored backup only holds until the next sync', async () => {
     const { s } = world();
     s.targets.push({ provider: 'oneDrive', root: 'C:\\OneDrive', folder: 'C:\\OneDrive\\zWorkTracker', status: { lastWrittenAt: null, lastReadAt: null, lastError: null, lastErrorAt: null, warnings: [], ignoredFiles: 0, devicesSeen: 0 } });
     const u = mouse();
     boot(s);
     await u.click(trigger(await openDetails(u, 'Quarterly report')));
     const dialog = await review();
-    expect(dialog).toHaveTextContent("With sync on, this can't be undone. It reaches your other devices at their next sync.");
-    expect(dialog).toHaveTextContent('Restoring a backup made before the delete (Settings, Backups) brings the task back only until the next sync merges the delete in again.');
+    expect(dialog).toHaveTextContent(`You can restore the task, with all its time, from ${RESTORE_FROM}.`);
+    expect(dialog).toHaveTextContent('With sync on, the delete reaches your other devices at their next sync, and so does a restore.');
+    expect(dialog).toHaveTextContent('After 32 days, the only way back is a backup made before the delete (Settings, Backups), which brings the task back only until the next sync merges the delete in again.');
+    expect(dialog.textContent).not.toMatch(/undone|for good|permanent/i);
   });
 
   it('masks the earnings while Hide earnings is on, and shows them otherwise', async () => {
@@ -306,7 +312,8 @@ describe('the last dialog', () => {
     const u = mouse();
     boot(s);
     const { last } = await toFinal(u, 'Quarterly report');
-    expect(last).toHaveTextContent('This deletes “Quarterly report” and the 2h 00m logged on it from Mock PC and from synced devices. It can\'t be undone.');
+    expect(last).toHaveTextContent(`This deletes “Quarterly report” and the 2h 00m logged on it from Mock PC and from synced devices. You can restore it from ${RESTORE_FROM}.`);
+    expect(last.textContent).not.toMatch(/undone|for good|permanent/i);
     expect(button(last, 'Keep it')).toHaveFocus();
     expect(button(last, 'Delete task')).toHaveClass('btn-danger');
     expect(calls('delete_task')).toHaveLength(0);

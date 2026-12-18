@@ -833,7 +833,11 @@ fn check_task_record(key: &str, t: &Task, now: Ts) -> Result<(), CoreError> {
     ] {
         check_stamp(stamp, now)?;
     }
-    if let Some(stamp) = &t.discarded {
+    // The delete marker is checked as a stamp, whatever a restore makes of it.
+    for stamp in [&t.discarded, &t.archived_stamp, &t.restored_stamp]
+        .into_iter()
+        .flatten()
+    {
         check_stamp(stamp, now)?;
     }
     if let Some(at) = t.stopped_at {
@@ -1395,6 +1399,35 @@ mod tests {
             by: "x".repeat(MAX_ID_LEN + 1),
         });
         assert!(check_shared(&s, c.now).is_err(), "too long a device id");
+    }
+
+    /// A far-future restore would keep a task from ever being deleted again, and a far-future archive from being
+    /// unarchived: both clocks are checked as any stamp is.
+    #[test]
+    fn the_archive_and_restore_clocks_are_checked_like_any_stamp() {
+        use crate::machine::tests::{ctx, project_input, task_input};
+        let c = ctx("2026-01-01T08:00:00Z");
+        let mut s = Shared::default();
+        let p = s.create_project(&c, &project_input("A")).unwrap();
+        let t = s.create_task(&c, &task_input("T", &p)).unwrap();
+        for restore in [false, true] {
+            let with = |at: Ts, by: String| {
+                let mut s = s.clone();
+                let task = s.tasks.get_mut(&t).unwrap();
+                let clock = if restore {
+                    &mut task.restored_stamp
+                } else {
+                    &mut task.archived_stamp
+                };
+                *clock = Some(Stamp { at, by });
+                s
+            };
+            check_shared(&with(c.now, "x".into()), c.now).unwrap();
+            let ahead = with(c.now.later(MAX_SKEW_SECS + 1), "x".into());
+            assert!(check_shared(&ahead, c.now).is_err(), "a far future date");
+            let long = with(c.now, "x".repeat(MAX_ID_LEN + 1));
+            assert!(check_shared(&long, c.now).is_err(), "too long a device id");
+        }
     }
 
     /// Each subtask's entry is checked as a record's fields are: what fails costs the task, as any bad field does.

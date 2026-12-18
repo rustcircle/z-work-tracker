@@ -135,6 +135,9 @@ impl Stamped for Task {
             active_subtask: _,
             active_subtask_stamp,
             subtask_tags,
+            archived: _,
+            archived_stamp,
+            restored_stamp,
             // A later version's fields: whatever clocks they hold mean nothing here.
             extra: _,
         } = self;
@@ -149,7 +152,11 @@ impl Stamped for Task {
         ] {
             f(s);
         }
-        if let Some(s) = discarded {
+        // The delete marker as a stamp, whatever a restore makes of it: an edit after it must still be later.
+        for s in [discarded, archived_stamp, restored_stamp]
+            .into_iter()
+            .flatten()
+        {
             f(s);
         }
         for entry in subtask_tags.values() {
