@@ -48,6 +48,9 @@ pub struct TaskView {
     pub pause_reason: Option<PauseReason>,
     pub created_at: Ts,
     pub stopped_at: Option<Ts>,
+    /// Archived by hand: still here and counted everywhere, but it can't be started, resumed or continued until it is
+    /// unarchived. Always sent.
+    pub archived: bool,
     /// Name of the other device this task is running on, if any.
     pub running_elsewhere: Option<String>,
     pub continued_from: Option<String>,
@@ -73,6 +76,30 @@ pub struct SubtaskView {
     /// The subtask's own tags, some of the task's in its order (empty is "No tag"), or `None` for "Same as task". Its
     /// time counts under these, or under the task's tags when `None`.
     pub tags: Option<Vec<String>>,
+}
+
+/// How a task in "Recently deleted" went: as a draft (`delete_draft`), or with all its time (`delete_task`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DeletedKind {
+    Draft,
+    WithTime,
+}
+
+/// A task deleted no more than `machine::RESTORE_WINDOW_SECS` ago, which `restore_task` brings back. `DeletedTask` in
+/// `src/lib/types.ts` has the same shape.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeletedTask {
+    pub id: String,
+    pub name: String,
+    pub project_id: String,
+    /// When it was deleted: its `discarded` for one deleted with its time, its delete marker for a draft.
+    pub deleted_at: Ts,
+    pub kind: DeletedKind,
+    /// The time that comes back with it: its segments as they count (voided ones not at all, an open one up to the last
+    /// moment known), with no time away taken off. 0 for a draft.
+    pub logged_secs: i64,
 }
 
 /// One recorded segment with its correction, for the corrections screen.
@@ -259,6 +286,8 @@ pub struct Snapshot {
     pub tzdb_version: &'static str,
     pub projects: Vec<ProjectView>,
     pub tasks: Vec<TaskView>,
+    /// The tasks deleted in the last 32 days, newest first and by id for the same instant. Always sent.
+    pub recently_deleted: Vec<DeletedTask>,
     pub segments: Vec<SegmentView>,
     pub shifts: Vec<ShiftVersion>,
     pub rates: Vec<RateVersion>,

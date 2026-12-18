@@ -20,6 +20,7 @@ use crate::validate::{
     check_description, check_hhmm, check_rate, check_rounding, check_shift, check_subtask_key,
     clean_color, clean_non_negative, clean_text, is_currency, parse_zone,
 };
+use crate::view::{DeletedKind, DeletedTask};
 
 /// The moment and the device an operation happens on.
 #[derive(Clone, Copy, Debug)]
@@ -299,6 +300,68 @@ fn new_id() -> String {
     Uuid::new_v4().to_string()
 }
 
+/// What starting, resuming or continuing an archived task is refused with (`CoreError::Conflict`).
+pub const ARCHIVED_TASK: &str = "this task is archived; unarchive it first";
+
+/// How much of an audit entry's `after` the task ids of one bulk archive may fill. Every device reads an entry of up to
+/// `MAX_AUDIT_VALUE_BYTES` and leaves out a larger one, so the list stops short of that, however many tasks were
+/// archived; the entry's `count` has them all.
+const BULK_ARCHIVE_IDS_BYTES: usize = crate::validate::MAX_AUDIT_VALUE_BYTES - 1024;
+
+/// Writes `archived` with its clock moved past the one it replaces. The two merge as one pair by that clock
+/// (`merge::late_field`), so the value is never written without it.
+fn set_archived(ctx: &Ctx<'_>, t: &mut Task, archived: bool) {
+    let prev = t.archived_stamp.take().unwrap_or_default();
+    t.archived = archived;
+    t.archived_stamp = Some(ctx.next(&prev));
+}
+
+/// How long a deleted task stays in "Recently deleted" and can be restored: 32 days, to the second. Nothing is purged
+/// after that: another device's copy or a backup would bring the records back through the merge, and time whose task
+/// record is gone would count again. An older deletion is only left out of the list, and its restore refused.
+pub const RESTORE_WINDOW_SECS: i64 = 32 * 86_400;
+/// What `restore_task` is refused with (`CoreError::Conflict`), in the order it checks.
+pub const NOT_DELETED: &str = "this task isn't deleted";
+pub const DELETED_TOO_LONG_AGO: &str = "deleted more than 32 days ago; restore a backup instead";
+pub const PROJECT_DELETED: &str = "its project was deleted; this task can't be restored";
+
+/// How a task that isn't live was deleted, and when: with its time while its `discarded` is later than its last
+/// restore (`Task::is_discarded`), otherwise as a draft, when its delete marker says. `None` for a live task.
+#[must_use]
+pub fn deletion(t: &Task) -> Option<(DeletedKind, Ts)> {
+    if t.is_live() {
+        return None;
+    }
+    if t.is_discarded() {
+        return t.discarded.as_ref().map(|d| (DeletedKind::WithTime, d.at));
+    }
+    Some((DeletedKind::Draft, t.deleted_stamp.at))
+}
+
+/// A deletion at `at` is listed and can be restored at `now` while it is no more than `RESTORE_WINDOW_SECS` old. One
+/// dated after `now`, by a clock ahead of this one, is too.
+fn restorable(at: Ts, now: Ts) -> bool {
+    now.secs().saturating_sub(at.secs()) <= RESTORE_WINDOW_SECS
+}
+
+/// The first of `ids`, in order, whose JSON list takes at most `budget` bytes.
+fn first_ids_that_fit(ids: &[String], budget: usize) -> Vec<&str> {
+    // The brackets, then each id as JSON writes it, quoted and escaped, with a comma.
+    let mut room = budget.saturating_sub(2);
+    let mut fit = Vec::new();
+    for id in ids {
+        let len = serde_json::to_string(id)
+            .map_or(usize::MAX, |s| s.len())
+            .saturating_add(1);
+        let Some(left) = room.checked_sub(len) else {
+            break;
+        };
+        room = left;
+        fit.push(id.as_str());
+    }
+    fit
+}
+
 /// A pause request that will close one of this device's open segments.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PauseRequestDue {
@@ -321,6 +384,16 @@ impl Shared {
             .get(id)
             .filter(|t| t.is_live())
             .ok_or(CoreError::NotFound("task"))
+    }
+
+    /// A live task that a start, a resume or a continuation may take up. An archived one is refused before anything
+    /// else about it is looked at, its state included: unarchiving is what it needs first.
+    pub(crate) fn unarchived_task(&self, id: &str) -> Result<&Task, CoreError> {
+        let task = self.live_task(id)?;
+        if task.archived {
+            return Err(CoreError::Conflict(ARCHIVED_TASK.into()));
+        }
+        Ok(task)
     }
 
     fn check_project_name(&self, name: &str, except: Option<&str>) -> Result<(), CoreError> {
@@ -537,8 +610,9 @@ impl Shared {
     pub fn create_task(&mut self, ctx: &Ctx<'_>, input: &TaskInput) -> Result<String, CoreError> {
         let (name, project_id) = self.clean_task(input, None)?;
         self.check_tag_ids(&input.tags)?;
+        // Continuing an archived task would carry on work that was put away.
         if let Some(source) = &input.continued_from {
-            self.live_task(source)?;
+            self.unarchived_task(source)?;
         }
         let id = new_id();
         self.tasks.insert(
@@ -566,6 +640,9 @@ impl Shared {
                 active_subtask_stamp: ctx.stamp(),
                 // A new task, a copy and a template's task start with every subtask on "Same as task".
                 subtask_tags: BTreeMap::new(),
+                archived: false,
+                archived_stamp: None,
+                restored_stamp: None,
                 extra: Extra::new(),
             },
         );
@@ -818,9 +895,10 @@ impl Shared {
         Ok(())
     }
 
-    /// Deletes a task and everything logged on it, from every view on every device, for good. The
-    /// records stay in the file, so a backup can bring them back, and `Task::is_live` keeps them from
-    /// everything else, including time that only reaches a device afterwards.
+    /// Deletes a task and everything logged on it, from every view on every device. The records stay
+    /// in the file, so `restore_task` can bring the task back with all of it for 32 days
+    /// (`RESTORE_WINDOW_SECS`); after that only a backup made before the delete can. `Task::is_live`
+    /// keeps them from everything else, including time that only reaches a device afterwards.
     ///
     /// A timer on this device has to stop first. One on another device is no reason to wait, as that
     /// device may never come back: only it closes its segment, which `reconcile` does when the delete
@@ -860,6 +938,182 @@ impl Shared {
         t.discarded = Some(stamp);
         self.audit(ctx, "task", id, "delete", "", before, Value::Null);
         Ok(())
+    }
+
+    /// Archives a task by hand, or puts it back. Nothing else about it changes, and its time counts as before,
+    /// everywhere. A draft is refused whichever way (it is deleted instead), a running task only for archiving, and
+    /// both before anything else. Setting what the task already is changes nothing and writes no audit entry.
+    pub fn set_task_archived(
+        &mut self,
+        ctx: &Ctx<'_>,
+        id: &str,
+        archived: bool,
+    ) -> Result<(), CoreError> {
+        let task = self.live_task(id)?;
+        if task.state == TaskState::Draft {
+            return Err(CoreError::Conflict(
+                "a draft can't be archived; delete the draft instead".into(),
+            ));
+        }
+        if archived && task.state == TaskState::Running {
+            return Err(CoreError::Conflict(
+                "this task is running; pause or stop it before archiving it".into(),
+            ));
+        }
+        if task.archived == archived {
+            return Ok(());
+        }
+        let t = self.tasks.get_mut(id).ok_or(CoreError::NotFound("task"))?;
+        set_archived(ctx, t, archived);
+        let action = if archived { "archive" } else { "unarchive" };
+        self.audit(
+            ctx,
+            "task",
+            id,
+            action,
+            "",
+            serde_json::json!({ "archived": !archived }),
+            serde_json::json!({ "archived": archived }),
+        );
+        Ok(())
+    }
+
+    /// The stopped tasks last worked before `before`, by id: live, not archived, and with their stop and the end of the
+    /// latest time that counts on them (`end_of` for one still open) both earlier than `before`. `before` itself is not
+    /// earlier. A task with neither a stop nor any such time has nothing to go by and is left as it is.
+    #[must_use]
+    pub fn archivable_before(&self, before: Ts, end_of: &dyn Fn(&Segment) -> Ts) -> Vec<String> {
+        let mut last_end: BTreeMap<&str, Ts> = BTreeMap::new();
+        for seg in self.segments.values() {
+            let Some((start, end)) = seg.effective() else {
+                continue;
+            };
+            let end = end.unwrap_or_else(|| end_of(seg)).max(start);
+            let last = last_end.entry(seg.task_id.as_str()).or_insert(end);
+            *last = (*last).max(end);
+        }
+        self.tasks
+            .values()
+            .filter(|t| t.is_live() && !t.archived && t.state == TaskState::Stopped)
+            .filter(|t| {
+                t.stopped_at
+                    .max(last_end.get(t.id.as_str()).copied())
+                    .is_some_and(|last| last < before)
+            })
+            .map(|t| t.id.clone())
+            .collect()
+    }
+
+    /// Archives every task `archivable_before` names, as one change with one audit entry, `entity_id` empty, that says
+    /// how many and which. When there are none nothing is written. Returns how many it archived.
+    pub fn archive_tasks_before(
+        &mut self,
+        ctx: &Ctx<'_>,
+        before: Ts,
+        end_of: &dyn Fn(&Segment) -> Ts,
+    ) -> usize {
+        let due = self.archivable_before(before, end_of);
+        if due.is_empty() {
+            return 0;
+        }
+        for id in &due {
+            if let Some(t) = self.tasks.get_mut(id) {
+                set_archived(ctx, t, true);
+            }
+        }
+        let after = serde_json::json!({
+            "archivedBefore": before,
+            "count": due.len(),
+            "taskIds": first_ids_that_fit(&due, BULK_ARCHIVE_IDS_BYTES),
+        });
+        self.audit(ctx, "task", "", "archive", "", Value::Null, after);
+        due.len()
+    }
+
+    /// Brings back a task deleted no more than `RESTORE_WINDOW_SECS` ago, as it was, with everything logged on it and
+    /// its archive state. Its delete marker moves on with `deleted` cleared, which is all a draft needs. A task deleted
+    /// with its time also gets a `restored_stamp` later than its `discarded`, which lifts the discard on every device
+    /// that merges it. Both clocks move past the ones they replace, so the marker stays at or after the restore, and a
+    /// delete after this one (`delete_task` moves on from the marker) is later than it and takes the task away again.
+    ///
+    /// Refused, in this order: an unknown task (`NotFound`), a live one (`NOT_DELETED`), a deletion older than the
+    /// window (`DELETED_TOO_LONG_AGO`), and a task whose project is deleted (`PROJECT_DELETED`). An archived project is
+    /// no reason: the task is there, and starting it waits for the project, as for any task of it.
+    pub fn restore_task(&mut self, ctx: &Ctx<'_>, id: &str) -> Result<(), CoreError> {
+        let task = self.tasks.get(id).ok_or(CoreError::NotFound("task"))?;
+        let Some((kind, at)) = deletion(task) else {
+            return Err(CoreError::Conflict(NOT_DELETED.into()));
+        };
+        if !restorable(at, ctx.now) {
+            return Err(CoreError::Conflict(DELETED_TOO_LONG_AGO.into()));
+        }
+        let Ok(project) = self.live_project(&task.project_id) else {
+            return Err(CoreError::Conflict(PROJECT_DELETED.into()));
+        };
+        // What `delete_task` writes as its `before`, now as this entry's `after`.
+        let after = serde_json::json!({
+            "name": task.name,
+            "project": project.name,
+            "state": task.state,
+            "segments": self.segments.values().filter(|s| s.task_id == id).count(),
+            "pauses": self.pauses.values().filter(|p| p.task_id == id && !p.deleted).count(),
+        });
+        let t = self.tasks.get_mut(id).ok_or(CoreError::NotFound("task"))?;
+        if kind == DeletedKind::WithTime {
+            let last = t.discarded.clone().max(t.restored_stamp.clone());
+            t.restored_stamp = Some(ctx.next(&last.unwrap_or_default()));
+        }
+        t.deleted = false;
+        t.deleted_stamp = ctx.next(&t.deleted_stamp);
+        self.audit(ctx, "task", id, "restore", "", Value::Null, after);
+        Ok(())
+    }
+
+    /// "Recently deleted": the tasks deleted no more than `RESTORE_WINDOW_SECS` before `now`, newest first and by id
+    /// for the same instant. A task deleted with its time says how much comes back: its segments as they count, voided
+    /// ones not at all and one still open up to `end_of`, with no time away taken off. A draft has none to bring.
+    #[must_use]
+    pub fn recently_deleted(&self, now: Ts, end_of: &dyn Fn(&Segment) -> Ts) -> Vec<DeletedTask> {
+        let deleted: Vec<(&Task, DeletedKind, Ts)> = self
+            .tasks
+            .values()
+            .filter_map(|t| deletion(t).map(|(kind, at)| (t, kind, at)))
+            .filter(|(_, _, at)| restorable(*at, now))
+            .collect();
+        let mut logged: BTreeMap<&str, i64> = deleted
+            .iter()
+            .filter(|(_, kind, _)| *kind == DeletedKind::WithTime)
+            .map(|(t, _, _)| (t.id.as_str(), 0))
+            .collect();
+        if !logged.is_empty() {
+            for seg in self.segments.values() {
+                let Some(secs) = logged.get_mut(seg.task_id.as_str()) else {
+                    continue;
+                };
+                let Some((start, end)) = seg.effective() else {
+                    continue;
+                };
+                let end = end.unwrap_or_else(|| end_of(seg)).max(start);
+                *secs += end.secs() - start.secs();
+            }
+        }
+        let mut rows: Vec<DeletedTask> = deleted
+            .into_iter()
+            .map(|(t, kind, at)| DeletedTask {
+                id: t.id.clone(),
+                name: t.name.clone(),
+                project_id: t.project_id.clone(),
+                deleted_at: at,
+                kind,
+                logged_secs: logged.get(t.id.as_str()).copied().unwrap_or(0),
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            b.deleted_at
+                .cmp(&a.deleted_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        rows
     }
 
     /// The open segments owned by this device.
@@ -995,7 +1249,7 @@ impl Shared {
         required: TaskState,
         action: &'static str,
     ) -> Result<Transition, CoreError> {
-        let task = self.live_task(id)?;
+        let task = self.unarchived_task(id)?;
         if task.state != required {
             return Err(CoreError::IllegalTransition {
                 action,
@@ -3083,5 +3337,752 @@ pub(crate) mod tests {
             "the copy's subtasks are new ones"
         );
         assert!(subtasks::EffectiveTags::of(copy).uniform());
+    }
+
+    fn conflict(r: Result<impl std::fmt::Debug, CoreError>) -> String {
+        match r {
+            Err(CoreError::Conflict(m)) => m,
+            other => panic!("not a conflict: {other:?}"),
+        }
+    }
+
+    /// The audit entries about `id`, as (action, before, after), by action.
+    fn audit_of(s: &Shared, id: &str) -> Vec<(String, Value, Value)> {
+        let mut out: Vec<_> = s
+            .audit_log
+            .values()
+            .filter(|a| a.entity == "task" && a.entity_id == id)
+            .map(|a| (a.action.clone(), a.before.clone(), a.after.clone()))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    #[test]
+    fn archive_refuses_running_task() {
+        let (mut s, _, t) = base();
+        s.start(&ctx("2026-01-01T09:00:00Z"), &t).unwrap();
+        let before = s.clone();
+        assert_eq!(
+            conflict(s.set_task_archived(&ctx("2026-01-01T09:30:00Z"), &t, true)),
+            "this task is running; pause or stop it before archiving it"
+        );
+        assert_eq!(s, before, "nothing changed");
+
+        // Unarchiving is allowed whatever the state: a task archived while another device was timing it comes back
+        // running from that device.
+        s.pause(&ctx("2026-01-01T09:30:00Z"), &t).unwrap();
+        s.set_task_archived(&ctx("2026-01-01T09:31:00Z"), &t, true)
+            .unwrap();
+        s.tasks.get_mut(&t).unwrap().state = TaskState::Running;
+        s.set_task_archived(&ctx("2026-01-01T09:32:00Z"), &t, false)
+            .unwrap();
+        assert!(!s.tasks[&t].archived);
+    }
+
+    #[test]
+    fn archive_refuses_draft() {
+        let (mut s, _, t) = base();
+        let before = s.clone();
+        // Whichever way: the draft check comes before "already so".
+        for archived in [true, false] {
+            assert_eq!(
+                conflict(s.set_task_archived(&ctx("2026-01-01T09:00:00Z"), &t, archived)),
+                "a draft can't be archived; delete the draft instead",
+                "archived: {archived}"
+            );
+        }
+        assert_eq!(s, before, "nothing changed");
+        assert!(matches!(
+            s.set_task_archived(&ctx("2026-01-01T09:00:00Z"), "nope", true),
+            Err(CoreError::NotFound("task"))
+        ));
+    }
+
+    #[test]
+    fn archiving_writes_the_flag_with_its_clock_and_one_audit_entry_each_way() {
+        let (mut s, _, t) = base();
+        s.start(&ctx("2026-01-01T09:00:00Z"), &t).unwrap();
+        s.pause(&ctx("2026-01-01T09:30:00Z"), &t).unwrap();
+        let untouched = s.tasks[&t].clone();
+        s.set_task_archived(&ctx("2026-01-01T10:00:00Z"), &t, true)
+            .unwrap();
+        let archived = s.tasks[&t].clone();
+        assert!(archived.archived);
+        let clock = archived.archived_stamp.clone().unwrap();
+        assert_eq!(
+            (clock.at.iso().as_str(), clock.by.as_str()),
+            ("2026-01-01T10:00:00Z", DEV)
+        );
+        // Nothing else about the task changes.
+        assert_eq!(
+            Task {
+                archived: false,
+                archived_stamp: None,
+                ..archived.clone()
+            },
+            untouched
+        );
+        assert_eq!(
+            audit_of(&s, &t),
+            vec![(
+                "archive".to_owned(),
+                json!({ "archived": false }),
+                json!({ "archived": true })
+            )]
+        );
+
+        // Asking for what it already is changes nothing, and writes no entry.
+        let same = s.clone();
+        s.set_task_archived(&ctx("2026-01-01T10:05:00Z"), &t, true)
+            .unwrap();
+        assert_eq!(s, same);
+
+        // An unarchive moves the clock past the archive's, even with the wall clock behind it.
+        s.set_task_archived(&ctx("2026-01-01T09:59:00Z"), &t, false)
+            .unwrap();
+        let back = &s.tasks[&t];
+        assert!(!back.archived);
+        assert!(back.archived_stamp.clone().unwrap() > clock);
+        assert_eq!(
+            audit_of(&s, &t),
+            vec![
+                (
+                    "archive".to_owned(),
+                    json!({ "archived": false }),
+                    json!({ "archived": true })
+                ),
+                (
+                    "unarchive".to_owned(),
+                    json!({ "archived": true }),
+                    json!({ "archived": false })
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_archived_task_is_not_started_resumed_or_continued() {
+        let (mut s, p, t) = base();
+        s.start(&ctx("2026-01-01T09:00:00Z"), &t).unwrap();
+        s.stop(&ctx("2026-01-01T09:30:00Z"), &t).unwrap();
+        let paused = s
+            .create_task(&ctx("2026-01-01T09:40:00Z"), &task_input("Later", &p))
+            .unwrap();
+        s.start(&ctx("2026-01-01T09:40:00Z"), &paused).unwrap();
+        s.pause(&ctx("2026-01-01T09:50:00Z"), &paused).unwrap();
+        let c = ctx("2026-01-01T10:00:00Z");
+        s.set_task_archived(&c, &t, true).unwrap();
+        s.set_task_archived(&c, &paused, true).unwrap();
+        let mut next = task_input("Next", &p);
+        next.continued_from = Some(t.clone());
+        let before = s.clone();
+
+        // Before the state is looked at: a stopped task couldn't start anyway, and says it is archived.
+        assert_eq!(conflict(s.start(&c, &t)), ARCHIVED_TASK);
+        assert_eq!(conflict(s.resume(&c, &paused)), ARCHIVED_TASK);
+        assert_eq!(conflict(s.create_task(&c, &next)), ARCHIVED_TASK);
+        assert_eq!(s, before, "nothing changed");
+
+        // Unarchived, each goes by its state again.
+        s.set_task_archived(&c, &t, false).unwrap();
+        s.set_task_archived(&c, &paused, false).unwrap();
+        assert!(matches!(
+            s.start(&c, &t),
+            Err(CoreError::IllegalTransition {
+                action: "start",
+                state: "stopped"
+            })
+        ));
+        s.resume(&ctx("2026-01-01T10:05:00Z"), &paused).unwrap();
+        let continued = s.create_task(&c, &next).unwrap();
+        assert_eq!(
+            s.tasks[&continued].continued_from.as_deref(),
+            Some(t.as_str())
+        );
+    }
+
+    /// A stopped task with no time yet: `seg` gives it what it has.
+    fn stopped_task(s: &mut Shared, p: &str, name: &str, stopped: Option<&str>) -> String {
+        let t = s
+            .create_task(&ctx("2026-03-01T08:00:00Z"), &task_input(name, p))
+            .unwrap();
+        let task = s.tasks.get_mut(&t).unwrap();
+        task.state = TaskState::Stopped;
+        task.stopped_at = stopped.map(|at| Ts::parse(at).unwrap());
+        t
+    }
+
+    fn edit_segment(s: &mut Shared, id: &str, start: &str, end: &str, voided: bool) {
+        s.segments.get_mut(id).unwrap().edit = Some(crate::model::SegmentEdit {
+            start: Ts::parse(start).unwrap(),
+            end: Ts::parse(end).unwrap(),
+            voided,
+            reason: "test".into(),
+            settled: false,
+        });
+    }
+
+    /// `before` as the page sends it: the local midnight of the chosen day, 10 March 2026 in New York (EDT, -04:00),
+    /// which is 04:00 UTC. A task is archived when its stop and the end of its latest time that counts are both earlier.
+    #[test]
+    fn archive_tasks_before_takes_the_stopped_tasks_last_worked_before_the_instant() {
+        use crate::billing::tests::seg;
+        let mut s = Shared::default();
+        let p = s
+            .create_project(&ctx("2026-03-01T08:00:00Z"), &project_input("Alpha"))
+            .unwrap();
+        let before = Ts::parse("2026-03-10T00:00:00-04:00").unwrap();
+        assert_eq!(before.iso(), "2026-03-10T04:00:00Z");
+
+        // 21:00 on the 9th in New York, though already the 10th in UTC.
+        let evening = stopped_task(&mut s, &p, "Evening", Some("2026-03-10T01:00:00Z"));
+        seg(
+            &mut s,
+            &evening,
+            "s-evening",
+            "2026-03-10T00:00:00Z",
+            "2026-03-10T01:00:00Z",
+        );
+        let just_before = stopped_task(&mut s, &p, "Just before", Some("2026-03-10T03:59:59Z"));
+        seg(
+            &mut s,
+            &just_before,
+            "s-just",
+            "2026-03-10T03:00:00Z",
+            "2026-03-10T03:59:59Z",
+        );
+        // Exactly at midnight is not before it.
+        let at_midnight = stopped_task(&mut s, &p, "At midnight", Some("2026-03-10T04:00:00Z"));
+        seg(
+            &mut s,
+            &at_midnight,
+            "s-midnight",
+            "2026-03-10T03:00:00Z",
+            "2026-03-10T04:00:00Z",
+        );
+        // Stopped before, with time that ends after (entered or merged later).
+        let later_time = stopped_task(&mut s, &p, "Later time", Some("2026-03-09T12:00:00Z"));
+        seg(
+            &mut s,
+            &later_time,
+            "s-later",
+            "2026-03-10T04:30:00Z",
+            "2026-03-10T05:00:00Z",
+        );
+        // The same, voided: it counts for nothing.
+        let voided = stopped_task(&mut s, &p, "Voided", Some("2026-03-09T12:00:00Z"));
+        seg(
+            &mut s,
+            &voided,
+            "s-voided",
+            "2026-03-10T04:30:00Z",
+            "2026-03-10T05:00:00Z",
+        );
+        edit_segment(
+            &mut s,
+            "s-voided",
+            "2026-03-10T04:30:00Z",
+            "2026-03-10T05:00:00Z",
+            true,
+        );
+        // Corrected to end earlier: the correction is what counts.
+        let corrected = stopped_task(&mut s, &p, "Corrected", Some("2026-03-09T12:00:00Z"));
+        seg(
+            &mut s,
+            &corrected,
+            "s-corrected",
+            "2026-03-10T04:30:00Z",
+            "2026-03-10T05:00:00Z",
+        );
+        edit_segment(
+            &mut s,
+            "s-corrected",
+            "2026-03-09T11:00:00Z",
+            "2026-03-09T11:30:00Z",
+            false,
+        );
+        // Still open on another device: it runs to where `end_of` says, here now.
+        let open_elsewhere =
+            stopped_task(&mut s, &p, "Open elsewhere", Some("2026-03-09T12:00:00Z"));
+        seg(
+            &mut s,
+            &open_elsewhere,
+            "s-open",
+            "2026-03-09T11:00:00Z",
+            "",
+        );
+        s.segments.get_mut("s-open").unwrap().device_id = "other".into();
+        // A stop and no time at all: the stop is what it goes by.
+        let no_time = stopped_task(&mut s, &p, "No time", Some("2026-03-05T10:00:00Z"));
+        // Neither a stop nor any time: nothing to go by.
+        let nothing = stopped_task(&mut s, &p, "Nothing", None);
+        // Only stopped tasks, only live ones, and only those not archived yet.
+        let paused = stopped_task(&mut s, &p, "Paused", None);
+        s.tasks.get_mut(&paused).unwrap().state = TaskState::Paused;
+        seg(
+            &mut s,
+            &paused,
+            "s-paused",
+            "2026-03-02T09:00:00Z",
+            "2026-03-02T10:00:00Z",
+        );
+        let draft = s
+            .create_task(&ctx("2026-03-01T08:00:00Z"), &task_input("Draft", &p))
+            .unwrap();
+        let deleted = stopped_task(&mut s, &p, "Deleted", Some("2026-03-02T10:00:00Z"));
+        s.delete_task(&ctx("2026-03-03T08:00:00Z"), &deleted)
+            .unwrap();
+        let already = stopped_task(&mut s, &p, "Already", Some("2026-03-02T10:00:00Z"));
+        s.set_task_archived(&ctx("2026-03-03T08:00:00Z"), &already, true)
+            .unwrap();
+        let already_clock = s.tasks[&already].archived_stamp.clone();
+
+        let now = Ts::parse("2026-03-12T00:00:00Z").unwrap();
+        let end_of = |x: &Segment| x.end.unwrap_or(now);
+        let mut expected = vec![evening, just_before, voided, corrected, no_time];
+        expected.sort();
+        assert_eq!(s.archivable_before(before, &end_of), expected);
+        let entries = s.audit_log.len();
+
+        let c = ctx("2026-03-12T00:00:00Z");
+        assert_eq!(s.archive_tasks_before(&c, before, &end_of), 5);
+        for id in &expected {
+            let t = &s.tasks[id];
+            assert!(t.archived, "{}", t.name);
+            assert_eq!(
+                t.archived_stamp,
+                Some(c.next(&Stamp::default())),
+                "{}",
+                t.name
+            );
+        }
+        for id in [
+            &at_midnight,
+            &later_time,
+            &open_elsewhere,
+            &nothing,
+            &paused,
+            &draft,
+            &deleted,
+        ] {
+            assert!(!s.tasks[id].archived, "{}", s.tasks[id].name);
+        }
+        assert_eq!(
+            s.tasks[&already].archived_stamp, already_clock,
+            "left as it was"
+        );
+        // One entry for all of them.
+        assert_eq!(s.audit_log.len(), entries + 1);
+        let bulk: Vec<_> = s
+            .audit_log
+            .values()
+            .filter(|a| a.entity_id.is_empty())
+            .collect();
+        assert_eq!(bulk.len(), 1);
+        let a = bulk[0];
+        assert_eq!(
+            (a.entity.as_str(), a.action.as_str(), a.reason.as_str()),
+            ("task", "archive", "")
+        );
+        assert_eq!(a.before, Value::Null);
+        assert_eq!(
+            a.after,
+            json!({ "archivedBefore": "2026-03-10T04:00:00Z", "count": 5, "taskIds": expected })
+        );
+
+        // Nothing left to archive: nothing is written.
+        let unchanged = s.clone();
+        assert_eq!(
+            s.archive_tasks_before(&ctx("2026-03-12T01:00:00Z"), before, &end_of),
+            0
+        );
+        assert_eq!(s, unchanged);
+    }
+
+    /// However many tasks one archive takes, its audit entry stays one every device reads: the list of ids stops short
+    /// of the size a reader leaves out, and the count has them all.
+    #[test]
+    fn a_bulk_archive_of_thousands_of_tasks_still_writes_an_entry_every_device_reads() {
+        let mut s = Shared::default();
+        let p = s
+            .create_project(&ctx("2026-03-01T08:00:00Z"), &project_input("Alpha"))
+            .unwrap();
+        let many = 3000;
+        for i in 0..many {
+            stopped_task(
+                &mut s,
+                &p,
+                &format!("Task {i}"),
+                Some("2026-03-02T10:00:00Z"),
+            );
+        }
+        let now = Ts::parse("2026-03-12T00:00:00Z").unwrap();
+        let before = Ts::parse("2026-03-10T00:00:00Z").unwrap();
+        let count = s.archive_tasks_before(&ctx("2026-03-12T00:00:00Z"), before, &|x| {
+            x.end.unwrap_or(now)
+        });
+        assert_eq!(count, many);
+        assert!(s.tasks.values().all(|t| t.archived));
+        let entry = s.audit_log.values().next().unwrap();
+        assert_eq!(entry.after["count"], json!(many));
+        let listed: Vec<&str> = entry.after["taskIds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        // The first ones, in order, as many as fit.
+        let ids: Vec<&str> = s.tasks.keys().map(String::as_str).collect();
+        assert!(
+            listed.len() > 1000 && listed.len() < many,
+            "{}",
+            listed.len()
+        );
+        assert_eq!(listed, ids[..listed.len()]);
+        assert!(
+            serde_json::to_vec(&entry.after).unwrap().len()
+                <= crate::validate::MAX_AUDIT_VALUE_BYTES
+        );
+        crate::validate::check_shared(&s, now).unwrap();
+    }
+
+    #[test]
+    fn the_ids_that_fit_are_counted_as_json_writes_them() {
+        let ids = vec!["ab".to_owned(), "c\"d".to_owned(), "e".to_owned()];
+        // 2 bytes for the brackets, then each id as JSON with a comma: `"ab",` 5, `"c\"d",` 7, `"e",` 4.
+        assert_eq!(first_ids_that_fit(&ids, 2), Vec::<&str>::new());
+        assert_eq!(first_ids_that_fit(&ids, 7), vec!["ab"]);
+        assert_eq!(first_ids_that_fit(&ids, 13), vec!["ab"]);
+        assert_eq!(first_ids_that_fit(&ids, 14), vec!["ab", "c\"d"]);
+        assert_eq!(first_ids_that_fit(&ids, 18), vec!["ab", "c\"d", "e"]);
+        assert!(
+            serde_json::to_vec(&first_ids_that_fit(&ids, 18))
+                .unwrap()
+                .len()
+                <= 18
+        );
+    }
+
+    fn at(iso: &str) -> Ts {
+        Ts::parse(iso).unwrap()
+    }
+
+    /// The segment of `t` that started at `start`.
+    fn segment_from(s: &Shared, t: &str, start: &str) -> String {
+        s.segments
+            .values()
+            .find(|x| x.task_id == t && x.start == at(start))
+            .unwrap()
+            .id
+            .clone()
+    }
+
+    /// The audit entries about `id`, oldest first.
+    fn entries_about<'a>(s: &'a Shared, id: &str) -> Vec<&'a crate::model::AuditEntry> {
+        let mut out: Vec<_> = s.audit_log.values().filter(|e| e.entity_id == id).collect();
+        out.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.id.cmp(&b.id)));
+        out
+    }
+
+    #[test]
+    fn restore_deleted_draft() {
+        let (mut s, _, t) = base();
+        s.delete_draft(&ctx("2026-01-02T09:00:00Z"), &t).unwrap();
+        let gone = s.tasks[&t].clone();
+        assert!(!gone.is_live());
+        assert_eq!(
+            deletion(&gone),
+            Some((DeletedKind::Draft, at("2026-01-02T09:00:00Z")))
+        );
+
+        s.restore_task(&ctx("2026-01-03T09:00:00Z"), &t).unwrap();
+        let back = &s.tasks[&t];
+        assert!(back.is_live());
+        assert_eq!(back.state, TaskState::Draft);
+        assert!(!back.deleted);
+        assert!(
+            back.deleted_stamp > gone.deleted_stamp,
+            "the marker moves on"
+        );
+        assert_eq!(
+            (&back.discarded, &back.restored_stamp),
+            (&None, &None),
+            "a draft only moves its marker"
+        );
+        assert_eq!(deletion(back), None);
+        let entry = entries_about(&s, &t).pop().unwrap();
+        assert_eq!(
+            (entry.entity.as_str(), entry.action.as_str(), &entry.before),
+            ("task", "restore", &Value::Null)
+        );
+        assert_eq!(
+            entry.after,
+            json!({"name": "Write", "project": "Alpha", "state": "draft", "segments": 0, "pauses": 0})
+        );
+        // Once: it isn't deleted now. And it can go again as a draft, and come back again.
+        assert_eq!(
+            conflict(s.restore_task(&ctx("2026-01-03T10:00:00Z"), &t)),
+            NOT_DELETED
+        );
+        s.delete_draft(&ctx("2026-01-04T09:00:00Z"), &t).unwrap();
+        assert!(!s.tasks[&t].is_live());
+        s.restore_task(&ctx("2026-01-04T09:00:00Z"), &t).unwrap();
+        assert!(s.tasks[&t].is_live());
+    }
+
+    /// The restore moves the delete marker past its own clock, so a delete straight after it, even in the same
+    /// second, issues a `discarded` later than the restore and the task is gone again. Without the marker moving, that
+    /// delete would be stamped equal to the restore, which keeps the task.
+    #[test]
+    fn restore_then_delete_again() {
+        let (mut s, _, t) = base();
+        s.start(&ctx("2026-01-01T09:00:00Z"), &t).unwrap();
+        s.stop(&ctx("2026-01-01T10:00:00Z"), &t).unwrap();
+        s.delete_task(&ctx("2026-01-02T09:00:00Z"), &t).unwrap();
+        let deleted = s.tasks[&t].clone();
+        assert!(deleted.is_discarded());
+
+        let now = ctx("2026-01-03T09:00:00Z");
+        s.restore_task(&now, &t).unwrap();
+        let task = s.tasks[&t].clone();
+        assert!(task.is_live() && !task.is_discarded() && !task.deleted);
+        assert_eq!(
+            task.discarded, deleted.discarded,
+            "the marker of the delete stays"
+        );
+        let restored = task.restored_stamp.clone().unwrap();
+        assert!(Some(&restored) > task.discarded.as_ref());
+        assert!(
+            task.deleted_stamp >= restored,
+            "the marker is never behind the restore"
+        );
+        assert_eq!(task.state, TaskState::Stopped, "nothing else changes");
+        assert_eq!(
+            entries_about(&s, &t)
+                .iter()
+                .map(|e| e.action.as_str())
+                .collect::<Vec<_>>(),
+            ["delete", "restore"]
+        );
+        assert_eq!(
+            entries_about(&s, &t)[1].after,
+            json!({"name": "Write", "project": "Alpha", "state": "stopped", "segments": 1, "pauses": 0})
+        );
+
+        s.delete_task(&now, &t).unwrap();
+        let again = &s.tasks[&t];
+        assert!(!again.is_live() && again.is_discarded());
+        assert!(again.discarded.as_ref() > Some(&restored));
+        assert_eq!(deletion(again).map(|d| d.0), Some(DeletedKind::WithTime));
+        // And back once more, in the same second.
+        s.restore_task(&now, &t).unwrap();
+        assert!(s.tasks[&t].is_live());
+    }
+
+    /// A delete stamped by a clock ahead of this one is lifted too: the restore moves past the delete's own stamp, not
+    /// only to this clock, and the window counts a deletion dated ahead as recent.
+    #[test]
+    fn a_restore_beats_a_delete_from_a_clock_ahead() {
+        let (mut s, _, t) = base();
+        s.start(&ctx("2026-01-01T09:00:00Z"), &t).unwrap();
+        s.stop(&ctx("2026-01-01T10:00:00Z"), &t).unwrap();
+        s.delete_task(&Ctx::at(at("2026-01-02T12:00:00Z"), "device-b"), &t)
+            .unwrap();
+        s.restore_task(&ctx("2026-01-02T09:00:00Z"), &t).unwrap();
+        let task = &s.tasks[&t];
+        assert!(task.is_live());
+        assert_eq!(
+            task.restored_stamp.as_ref().map(|r| r.at),
+            Some(at("2026-01-02T12:00:01Z"))
+        );
+        assert!(task.deleted_stamp >= *task.restored_stamp.as_ref().unwrap());
+    }
+
+    /// R3: an unknown task, then one that isn't deleted, then the 32 days, then the project. An archived project is
+    /// no reason to refuse. A refusal writes nothing.
+    #[test]
+    fn restore_refused_when_project_deleted() {
+        let (mut s, p, t) = base();
+        let c = ctx("2026-01-02T09:00:00Z");
+        assert!(matches!(
+            s.restore_task(&c, "no-such-task"),
+            Err(CoreError::NotFound("task"))
+        ));
+        assert_eq!(conflict(s.restore_task(&c, &t)), NOT_DELETED);
+        s.start(&ctx("2026-01-01T09:00:00Z"), &t).unwrap();
+        s.stop(&ctx("2026-01-01T10:00:00Z"), &t).unwrap();
+        s.delete_task(&c, &t).unwrap();
+        // With its last task gone the project can be deleted, and then the task can't come back to it.
+        s.delete_project(&ctx("2026-01-02T10:00:00Z"), &p).unwrap();
+        let before = s.clone();
+        assert_eq!(
+            conflict(s.restore_task(&ctx("2026-01-03T09:00:00Z"), &t)),
+            PROJECT_DELETED
+        );
+        // 33 days on, the deletion is too old first, whatever its project.
+        assert_eq!(
+            conflict(s.restore_task(&ctx("2026-02-04T09:00:00Z"), &t)),
+            DELETED_TOO_LONG_AGO
+        );
+        assert_eq!(s, before, "nothing written");
+
+        // Into an archived project: allowed, and the project stays archived.
+        let (mut s, p, t) = base();
+        let other = s
+            .create_task(&ctx("2026-01-01T08:00:00Z"), &task_input("Other", &p))
+            .unwrap();
+        s.delete_draft(&c, &t).unwrap();
+        s.set_project_archived(&ctx("2026-01-02T10:00:00Z"), &p, true)
+            .unwrap();
+        s.restore_task(&ctx("2026-01-03T09:00:00Z"), &t).unwrap();
+        assert!(s.tasks[&t].is_live() && s.tasks[&other].is_live());
+        assert!(s.projects[&p].archived);
+    }
+
+    /// The window is 32 days to the second for both kinds, counted from the latest deletion, and nothing is purged.
+    #[test]
+    fn a_deletion_is_restorable_for_32_days_to_the_second() {
+        let none: &dyn Fn(&Segment) -> Ts = &|x| x.start;
+        for draft in [true, false] {
+            let (mut s, _, t) = base();
+            let deleted_at = at("2026-01-02T09:00:00Z");
+            if draft {
+                s.delete_draft(&Ctx::at(deleted_at, DEV), &t).unwrap();
+            } else {
+                s.start(&ctx("2026-01-01T09:00:00Z"), &t).unwrap();
+                s.stop(&ctx("2026-01-01T10:00:00Z"), &t).unwrap();
+                s.delete_task(&Ctx::at(deleted_at, DEV), &t).unwrap();
+            }
+            let last = deleted_at.later(RESTORE_WINDOW_SECS);
+            assert_eq!(s.recently_deleted(last, none).len(), 1, "draft {draft}");
+            assert!(s.recently_deleted(last.later(1), none).is_empty());
+            let kept = s.clone();
+            assert_eq!(
+                conflict(s.restore_task(&Ctx::at(last.later(1), DEV), &t)),
+                DELETED_TOO_LONG_AGO
+            );
+            assert_eq!(s, kept, "refused, and the records are all still there");
+            s.restore_task(&Ctx::at(last, DEV), &t).unwrap();
+            assert!(s.tasks[&t].is_live(), "draft {draft}");
+        }
+    }
+
+    /// R5: what a task deleted with its time brings back is its segments as they count: a correction's times, voided
+    /// ones not at all, one still open up to `end_of`, and no time away taken off. A draft brings none. Newest first,
+    /// and by id for the same instant.
+    #[test]
+    fn recently_deleted_is_newest_first_with_the_time_that_comes_back() {
+        let (mut s, p, t) = base();
+        s.start(&ctx("2026-01-01T09:00:00Z"), &t).unwrap();
+        s.pause(&ctx("2026-01-01T10:00:00Z"), &t).unwrap();
+        s.resume(&ctx("2026-01-01T11:00:00Z"), &t).unwrap();
+        s.pause(&ctx("2026-01-01T11:30:00Z"), &t).unwrap();
+        s.resume(&ctx("2026-01-01T12:00:00Z"), &t).unwrap();
+        s.stop(&ctx("2026-01-01T12:20:00Z"), &t).unwrap();
+        let c = ctx("2026-01-01T13:00:00Z");
+        let first = segment_from(&s, &t, "2026-01-01T09:00:00Z");
+        s.void_segment(
+            &c,
+            &segment_from(&s, &t, "2026-01-01T11:00:00Z"),
+            "not work",
+        )
+        .unwrap();
+        s.correct_segment(
+            &c,
+            &crate::adjust::CorrectionInput {
+                segment_id: segment_from(&s, &t, "2026-01-01T12:00:00Z"),
+                start: at("2026-01-01T12:00:00Z"),
+                end: at("2026-01-01T12:10:00Z"),
+                reason: "shorter".into(),
+                allow_overlap: true,
+            },
+        )
+        .unwrap();
+        let gap = s
+            .add_gap(
+                &c,
+                &first,
+                at("2026-01-01T09:10:00Z"),
+                at("2026-01-01T09:20:00Z"),
+                crate::model::GapKind::Idle,
+            )
+            .unwrap();
+        s.gaps.get_mut(&gap).unwrap().decision = crate::model::GapDecision::Drop;
+        // Another device's segment, still open: it counts as far as `end_of` says.
+        let mut open = s.segments[&first].clone();
+        open.id = "seg-elsewhere".into();
+        open.device_id = "device-b".into();
+        open.start = at("2026-01-01T14:00:00Z");
+        open.end = None;
+        open.manual = false;
+        s.segments.insert(open.id.clone(), open);
+        s.delete_task(&ctx("2026-01-02T09:00:00Z"), &t).unwrap();
+
+        // Three drafts, two deleted in the same second.
+        let draft = |s: &mut Shared, name: &str| {
+            s.create_task(&ctx("2026-01-01T08:00:00Z"), &task_input(name, &p))
+                .unwrap()
+        };
+        let (d1, d2, d3) = (
+            draft(&mut s, "D1"),
+            draft(&mut s, "D2"),
+            draft(&mut s, "D3"),
+        );
+        s.delete_draft(&ctx("2026-01-01T15:00:00Z"), &d1).unwrap();
+        // Time entered by hand on D1 elsewhere, merged after its delete: a draft is still listed with none (R5).
+        let mut by_hand = s.segments[&first].clone();
+        by_hand.id = "seg-on-draft".into();
+        by_hand.task_id = d1.clone();
+        s.segments.insert(by_hand.id.clone(), by_hand);
+        for d in [&d2, &d3] {
+            s.delete_draft(&ctx("2026-01-03T09:00:00Z"), d).unwrap();
+        }
+        let end_of = |x: &Segment| x.start.later(900);
+        let rows = s.recently_deleted(at("2026-01-04T09:00:00Z"), &end_of);
+        let (lo, hi) = if d2 < d3 { (&d2, &d3) } else { (&d3, &d2) };
+        let row = |id: &str, name: &str, deleted_at: &str, kind, logged_secs| DeletedTask {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            project_id: p.clone(),
+            deleted_at: at(deleted_at),
+            kind,
+            logged_secs,
+        };
+        let name_of = |id: &str| s.tasks[id].name.clone();
+        assert_eq!(
+            rows,
+            vec![
+                row(
+                    lo,
+                    &name_of(lo),
+                    "2026-01-03T09:00:00Z",
+                    DeletedKind::Draft,
+                    0
+                ),
+                row(
+                    hi,
+                    &name_of(hi),
+                    "2026-01-03T09:00:00Z",
+                    DeletedKind::Draft,
+                    0
+                ),
+                // 1 h, the voided half hour not at all, the 20 minutes corrected to 10, the open one's 15 minutes;
+                // the 10 minutes away dropped from the first hour are not taken off.
+                row(
+                    &t,
+                    "Write",
+                    "2026-01-02T09:00:00Z",
+                    DeletedKind::WithTime,
+                    3600 + 600 + 900
+                ),
+                row(&d1, "D1", "2026-01-01T15:00:00Z", DeletedKind::Draft, 0),
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(&rows[2]).unwrap(),
+            json!({"id": t, "name": "Write", "projectId": p, "deletedAt": "2026-01-02T09:00:00Z", "kind": "withTime", "loggedSecs": 5100})
+        );
+        assert_eq!(serde_json::to_value(&rows[0]).unwrap()["kind"], "draft");
     }
 }

@@ -61,6 +61,7 @@ export function fullTask(t: Partial<Task> & Pick<Task, 'id' | 'projectId'>): Tas
     thinkingSecs: 0,
     pauseSecs: 0,
     unconfirmedSecs: 0,
+    archived: false,
     ...t,
   };
 }

@@ -4,6 +4,7 @@
 //! `cycle` and then `versions::run_due`, as the app runs them, and its lease thread a `tick`. Where the lease isn't the
 //! point, nobody ticks, so every device stays writable. Numbers are the design's test plan (section 12).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,14 +18,15 @@ use crate::epoch;
 use crate::gz;
 use crate::lease::LeaseStateName;
 use crate::lease_io::{self, TakeOverExpected, TakeOverMode, TakeOverOutcome};
+use crate::merge::merge;
 use crate::model::{
-    DeviceFile, EpochInfo, GapKind, PauseReason, SCHEMA_VERSION, Shared, SyncProvider, SyncTarget,
-    TaskState, VersionReason,
+    DeviceFile, EpochInfo, GapKind, PauseReason, SCHEMA_VERSION, Shared, Stamp, SyncProvider,
+    SyncTarget, Task, TaskState, VersionReason,
 };
 use crate::persist::Paths;
 use crate::summary::SummaryRequest;
 use crate::sync::{TargetStatus, devices_dir};
-use crate::testkit::{Device, FakeCloud, LIMIT, pinput};
+use crate::testkit::{Device, FakeCloud, LIMIT, pinput, tinput};
 use crate::time::Ts;
 use crate::versions::{self, VersionList, VersionName, version_name, versions_dir};
 
@@ -1701,4 +1703,519 @@ fn no_restore_is_numbered_past_what_a_reader_takes() {
     assert_eq!(epoch_of(&d), None);
     epoch::resolve_join(&d.svc, &d.view, SECOND, true, LIMIT).unwrap();
     assert_eq!(epoch_of(&d), Some(TOP));
+}
+
+// 1.6's keys beside 1.4 and 1.5 devices (plan C4). 1.6 adds three keys to a task and bumps nothing: a build that doesn't
+// know them keeps them in `extra` and merges a field and its clock as one pair (`merge::merge_extra`). Nothing here can
+// run a 1.5 build, so `as_held_by_1_5` is the task such a build holds after reading a file, and the merge of two of them
+// is `merge` over those, whose `merge_extra` and everything it calls are the 1.5.0 code, line for line.
+
+/// The most a 1.5 build reads in `schemaVersion`: it skips a file above it as written by a newer app.
+const SCHEMA_OF_1_5: u64 = 2;
+
+/// The keys of a task in 1.5 (model.rs at efb7f00; the task in the 1.4 fixture has the same). A build keeps any other
+/// key of a task in `extra`.
+pub(crate) const KEYS_OF_1_5: [&str; 21] = [
+    "id",
+    "name",
+    "nameStamp",
+    "projectId",
+    "projectStamp",
+    "description",
+    "descriptionStamp",
+    "deleted",
+    "deletedStamp",
+    "discarded",
+    "continuedFrom",
+    "createdAt",
+    "state",
+    "pauseReason",
+    "stateStamp",
+    "stoppedAt",
+    "tags",
+    "tagsStamp",
+    "activeSubtask",
+    "activeSubtaskStamp",
+    "subtaskTags",
+];
+
+/// What 1.6 adds, each key beside the field it belongs to: the clock of `archived` is `archived` and `Stamp`, which
+/// is the name 1.4 and 1.5 pair them by, and `restoredStamp` is a clock alone.
+pub(crate) const ADDED_IN_1_6: [&str; 3] = ["archived", "archivedStamp", "restoredStamp"];
+
+/// The collections in `data` in 1.5, and so in every file 1.6 writes.
+const DATA_OF_1_5: [&str; 15] = [
+    "auditLog",
+    "gaps",
+    "pauseRequests",
+    "pauses",
+    "prefixes",
+    "projects",
+    "rates",
+    "rounding",
+    "segments",
+    "settings",
+    "shifts",
+    "summaries",
+    "tags",
+    "tasks",
+    "templates",
+];
+
+/// A task as 1.5 and 1.4 write it: none of the new keys.
+const TASK_1_5: &str = r#"{
+  "id": "b6bc4c6a-7d31-45cf-9a28-3db8980e1fdb",
+  "name": "Design review",
+  "nameStamp": {"at": "2026-12-01T09:00:00Z", "by": "desk"},
+  "projectId": "06dc1c93-5426-47b1-b0b1-7f93daac9eff",
+  "projectStamp": {"at": "2026-12-01T09:00:00Z", "by": "desk"},
+  "description": {"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Review the new pages"}]}]},
+  "descriptionStamp": {"at": "2026-12-01T09:00:00Z", "by": "desk"},
+  "deleted": false,
+  "deletedStamp": {"at": "2026-12-01T09:00:00Z", "by": "desk"},
+  "discarded": null,
+  "continuedFrom": null,
+  "createdAt": "2026-12-01T09:00:00Z",
+  "state": "stopped",
+  "pauseReason": null,
+  "stateStamp": {"at": "2026-12-01T10:00:00Z", "by": "desk"},
+  "stoppedAt": "2026-12-01T10:00:00Z",
+  "tags": ["tag-concept"],
+  "tagsStamp": {"at": "2026-12-01T09:00:00Z", "by": "desk"},
+  "activeSubtask": null,
+  "activeSubtaskStamp": {"at": "2026-12-01T09:00:00Z", "by": "desk"}
+}"#;
+
+const T1: &str = "2026-12-02T09:00:00Z";
+const T2: &str = "2026-12-03T09:00:00Z";
+const T3: &str = "2026-12-04T09:00:00Z";
+
+fn stamped(iso: &str, by: &str) -> Stamp {
+    Stamp {
+        at: at(iso),
+        by: by.to_owned(),
+    }
+}
+
+fn clock(iso: &str, by: &str) -> Value {
+    json!({"at": iso, "by": by})
+}
+
+fn task_1_5() -> Task {
+    serde_json::from_str(TASK_1_5).unwrap()
+}
+
+/// The task as a 1.5 build holds it after reading `task`'s JSON: the keys it knows in their fields, every other key in
+/// `extra`, where its merge pairs them and its next write puts them back.
+pub(crate) fn as_held_by_1_5(task: &Task) -> Task {
+    let Value::Object(keys) = serde_json::to_value(task).unwrap() else {
+        unreachable!("a task is an object");
+    };
+    let mut held = task.clone();
+    (held.archived, held.archived_stamp, held.restored_stamp) = (false, None, None);
+    held.extra = keys
+        .into_iter()
+        .filter(|(key, _)| !KEYS_OF_1_5.contains(&key.as_str()))
+        .collect();
+    held
+}
+
+fn shared_of(task: &Task) -> Shared {
+    let mut shared = Shared::default();
+    shared.tasks.insert(task.id.clone(), task.clone());
+    shared
+}
+
+fn merged_by_1_6(a: &Task, b: &Task) -> Task {
+    merge(&shared_of(a), &shared_of(b))
+        .tasks
+        .remove(&a.id)
+        .unwrap()
+}
+
+/// What a 1.5 build writes for the task after merging two copies of it, and what 1.6 reads of that.
+pub(crate) fn merged_by_1_5(a: &Task, b: &Task) -> (Value, Task) {
+    let held = merge(
+        &shared_of(&as_held_by_1_5(a)),
+        &shared_of(&as_held_by_1_5(b)),
+    )
+    .tasks
+    .remove(&a.id)
+    .unwrap();
+    let written = serde_json::to_value(&held).unwrap();
+    let read = serde_json::from_value(written.clone()).unwrap();
+    (written, read)
+}
+
+fn keys_of(task: &Value) -> BTreeSet<&str> {
+    task.as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect()
+}
+
+/// A task written without any key 1.5 doesn't have.
+pub(crate) fn assert_has_no_new_key(task: &Value) {
+    let unknown: Vec<_> = keys_of(task)
+        .into_iter()
+        .filter(|k| !KEYS_OF_1_5.contains(k))
+        .collect();
+    assert!(unknown.is_empty(), "keys 1.5 doesn't have: {unknown:?}");
+}
+
+/// A 1.5 device, which read DESKTOP's file and wrote its own: the data as that build holds it, with the new keys in
+/// `extra`, and so written back as they came.
+const OLD15: &str = "0d0d0d0d-0000-4000-8000-000000000015";
+
+fn plant_1_5_copy(cloud: &FakeCloud, from: &Device) {
+    let mut file = from.s().device_file();
+    let read = serde_json::to_value(&file.data).unwrap();
+    for task in file.data.tasks.values_mut() {
+        *task = as_held_by_1_5(task);
+    }
+    assert_eq!(
+        serde_json::to_value(&file.data).unwrap(),
+        read,
+        "a 1.5 build writes the keys it doesn't know as it read them"
+    );
+    file.device_id = OLD15.to_owned();
+    file.device_name = "OLD15".to_owned();
+    cloud.put(
+        &FakeCloud::device_file_path(MAIN, OLD15),
+        &serde_json::to_vec(&file).unwrap(),
+    );
+}
+
+fn file_of(cloud: &FakeCloud, device: &str) -> Value {
+    let bytes = cloud
+        .latest(&FakeCloud::device_file_path(MAIN, device))
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// 1.6 keeps the file's version at 2, which every 1.5 build reads, and nothing else about the file's shape moves:
+/// the collections in `data` are 1.5's, and only the three keys are new on a task.
+#[test]
+fn schema_version_stays_2_and_a_file_with_an_archived_and_a_restored_task_is_written_as_schema_2() {
+    assert_eq!(
+        SCHEMA_VERSION, SCHEMA_OF_1_5,
+        "a higher number makes 1.5 skip every file this version writes"
+    );
+    let (cloud, a, b) = two();
+    let (p, archived) = a.task("Client", "Old work");
+    let restored = a
+        .s()
+        .create_task(&tinput("Deleted by mistake", &p))
+        .unwrap();
+    for t in [&archived, &restored] {
+        a.s().start_task(t).unwrap();
+        cloud.advance(600);
+        a.s().stop_task(t).unwrap();
+        cloud.advance(60);
+    }
+    a.s().set_task_archived(&archived, true).unwrap();
+    a.s().delete_task(&restored).unwrap();
+    cloud.advance(60);
+    a.s().restore_task(&restored).unwrap();
+    sync_all(&[&a, &b]);
+    let version = save(&a);
+
+    let file = file_of(&cloud, &a.id());
+    assert_eq!(file["schemaVersion"], json!(2));
+    let top: BTreeSet<_> = file
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let known = [
+        "data",
+        "deviceId",
+        "deviceName",
+        "epochInfo",
+        "lastHeartbeat",
+        "schemaVersion",
+        "writtenAt",
+    ];
+    assert!(top.iter().all(|k| known.contains(k)), "{top:?}");
+    assert_eq!(keys_of(&file["data"]), DATA_OF_1_5.into_iter().collect());
+    let tasks = &file["data"]["tasks"];
+    assert_eq!(tasks[&archived]["archived"], json!(true));
+    assert!(tasks[&archived]["archivedStamp"]["at"].is_string());
+    assert!(tasks[&archived].get("restoredStamp").is_none());
+    assert!(tasks[&restored]["restoredStamp"]["at"].is_string());
+    assert!(
+        tasks[&restored]["discarded"].is_object(),
+        "the tombstone stays: only a later clock undoes it"
+    );
+    assert_eq!(tasks[&restored]["deleted"], json!(false));
+    assert!(tasks[&restored].get("archived").is_none());
+    assert!(tasks[&restored].get("archivedStamp").is_none());
+    for task in tasks.as_object().unwrap().values() {
+        let unknown: Vec<_> = keys_of(task)
+            .into_iter()
+            .filter(|k| !KEYS_OF_1_5.contains(k) && !ADDED_IN_1_6.contains(k))
+            .collect();
+        assert!(unknown.is_empty(), "{unknown:?}");
+    }
+    assert_eq!(
+        a.s().file().version,
+        SCHEMA_OF_1_5,
+        "this device's own store"
+    );
+    assert_eq!(opened(&cloud, MAIN, &version).schema_version, SCHEMA_OF_1_5);
+    assert_eq!(file_of(&cloud, &b.id())["schemaVersion"], json!(2));
+
+    // The other device reads it, and takes both.
+    let laptop = b.s();
+    let tablet = &laptop.file().data.tasks;
+    assert!(tablet[&archived].archived && tablet[&archived].is_live());
+    assert!(tablet[&restored].is_live() && tablet[&restored].discarded.is_some());
+}
+
+/// What 1.5 wrote: no new key, and 1.6 reads it and writes it back as it came, so a task nobody archived or restored
+/// is the file 1.5 would have written.
+#[test]
+fn a_1_5_task_without_the_new_keys_reads_and_writes_back_as_it_came() {
+    let raw: Value = serde_json::from_str(TASK_1_5).unwrap();
+    let task = task_1_5();
+    assert!(!task.archived && task.archived_stamp.is_none() && task.restored_stamp.is_none());
+    assert!(task.extra.is_empty() && !task.is_discarded() && task.is_live());
+    assert_eq!(serde_json::to_value(&task).unwrap(), raw);
+    assert_has_no_new_key(&raw);
+    assert_eq!(as_held_by_1_5(&task), task);
+    assert_eq!(merged_by_1_6(&task, &task), task);
+    assert_eq!(merged_by_1_5(&task, &task).1, task);
+}
+
+/// A 1.5 copy, which has no keys and so no clock, never takes an archive away, whichever copy is merged into
+/// which, on 1.6 and on a build that holds the keys in `extra`. The clock goes with the flag.
+#[test]
+fn a_1_6_archive_stays_beside_a_1_5_copy_without_the_keys_in_either_order() {
+    let old = task_1_5();
+    let mut archived = old.clone();
+    archived.archived = true;
+    archived.archived_stamp = Some(stamped(T1, "laptop"));
+    let wire = serde_json::to_value(&archived).unwrap();
+    assert_eq!(wire["archived"], json!(true));
+    assert_eq!(wire["archivedStamp"], clock(T1, "laptop"));
+    for (x, y) in [(&old, &archived), (&archived, &old)] {
+        assert_eq!(merged_by_1_6(x, y), archived, "1.6");
+        let (written, read) = merged_by_1_5(x, y);
+        assert_eq!(written["archived"], json!(true), "1.5 keeps the flag");
+        assert_eq!(
+            written["archivedStamp"],
+            clock(T1, "laptop"),
+            "and its clock"
+        );
+        assert_eq!(read, archived, "and 1.6 reads back what it wrote");
+    }
+}
+
+/// A 1.5 device keeps a restore as a clock alone and merges it as one, so the later of two restores stands and one
+/// beside no restore is kept. It goes on hiding the task (it reads `discarded`, not the restore), which is what the
+/// plan says it does until it is updated, and nothing is lost: 1.6 reads the task back as restored.
+#[test]
+fn a_restore_is_kept_by_a_1_5_device_that_goes_on_hiding_the_task() {
+    let mut gone = task_1_5();
+    gone.deleted = true;
+    gone.deleted_stamp = stamped(T1, "desk");
+    gone.discarded = Some(stamped(T1, "desk"));
+    assert!(gone.is_discarded() && !gone.is_live());
+    let mut back = gone.clone();
+    back.deleted = false;
+    back.deleted_stamp = stamped(T2, "laptop");
+    back.restored_stamp = Some(stamped(T2, "laptop"));
+    assert!(!back.is_discarded() && back.is_live());
+    let wire = serde_json::to_value(&back).unwrap();
+    assert_eq!(wire["restoredStamp"], clock(T2, "laptop"));
+    assert!(wire.get("restored").is_none() && wire.get("archived").is_none());
+    for (x, y) in [(&gone, &back), (&back, &gone)] {
+        let merged = merged_by_1_6(x, y);
+        assert_eq!(merged, back, "1.6");
+        assert!(merged.is_live());
+        let (written, read) = merged_by_1_5(x, y);
+        assert_eq!(
+            written["restoredStamp"],
+            clock(T2, "laptop"),
+            "1.5 keeps it"
+        );
+        assert_eq!(written["discarded"], clock(T1, "desk"));
+        assert_eq!(read, back);
+        assert!(read.is_live(), "1.6 shows it again");
+        let held = as_held_by_1_5(&read);
+        assert!(!held.is_live(), "1.5 hides it until it is updated");
+    }
+    // A second restore, on another device, is later still: it wins on either build.
+    let mut again = back.clone();
+    again.restored_stamp = Some(stamped(T3, "tablet"));
+    for (x, y) in [(&back, &again), (&again, &back)] {
+        assert_eq!(merged_by_1_6(x, y).restored_stamp, again.restored_stamp);
+        assert_eq!(merged_by_1_5(x, y).1.restored_stamp, again.restored_stamp);
+    }
+}
+
+/// An archive a 1.5 device kept in `extra` (what it writes after reading one of 1.6's) loses to a later unarchive,
+/// and to nothing else: 1.6 writes an unarchive as the clock alone, 1.5 merges the pair by that clock, so the
+/// later clock decides on either build, in every order the copies meet in.
+#[test]
+fn a_1_6_unarchive_beats_an_older_archive_held_in_a_1_5_copys_extra() {
+    let file_of_1_5 = format!(
+        r#"{}, "archived": true, "archivedStamp": {{"at": "{T1}", "by": "laptop"}}}}"#,
+        TASK_1_5.trim_end().trim_end_matches('}')
+    );
+    let kept: Task = serde_json::from_str(&file_of_1_5).unwrap();
+    assert!(kept.archived && kept.archived_stamp == Some(stamped(T1, "laptop")));
+    let held = as_held_by_1_5(&kept);
+    assert_eq!(held.extra["archived"], json!(true), "in 1.5's `extra`");
+    assert_eq!(held.extra["archivedStamp"], clock(T1, "laptop"));
+
+    let mut unarchived = kept.clone();
+    unarchived.archived = false;
+    unarchived.archived_stamp = Some(stamped(T2, "desk"));
+    let wire = serde_json::to_value(&unarchived).unwrap();
+    assert!(
+        wire.get("archived").is_none(),
+        "an unarchive writes the clock alone"
+    );
+    assert_eq!(wire["archivedStamp"], clock(T2, "desk"));
+    let mut rearchived = kept.clone();
+    rearchived.archived_stamp = Some(stamped(T3, "laptop"));
+
+    for (x, y) in [(&kept, &unarchived), (&unarchived, &kept)] {
+        assert_eq!(merged_by_1_6(x, y), unarchived, "1.6");
+        let (written, read) = merged_by_1_5(x, y);
+        assert!(
+            written.get("archived").is_none(),
+            "1.5 writes no flag: {written}"
+        );
+        assert_eq!(written["archivedStamp"], clock(T2, "desk"));
+        assert_eq!(read, unarchived, "and 1.6 reads it as unarchived");
+    }
+    // Three copies, in every order and grouping: the archive of T3 outranks the unarchive of T2 and the archive of T1.
+    let copies = [&kept, &unarchived, &rearchived];
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let [x, y, z] = order.map(|i| copies[i]);
+        let by_1_6 = merged_by_1_6(&merged_by_1_6(x, y), z);
+        let by_1_5 = merged_by_1_5(&merged_by_1_5(x, y).1, z).1;
+        assert_eq!(by_1_6, rearchived, "1.6 {order:?}");
+        assert_eq!(by_1_5, rearchived, "1.5 {order:?}");
+        assert_eq!(merged_by_1_6(x, &merged_by_1_6(y, z)), rearchived);
+    }
+}
+
+/// A key from a later version, beside the new ones, comes through every merge unchanged: its value, and a clock of its
+/// own beside it, which the older copy's lack of it doesn't take away. A restore with a clock sits next to them.
+#[test]
+fn an_unknown_future_key_beside_the_new_ones_round_trips_unchanged() {
+    let mut raw: Value = serde_json::from_str(TASK_1_5).unwrap();
+    let future = json!({
+        "pinned": {"slot": 3, "tags": ["a", {"b": null}], "ratio": 0.25},
+        "budget": 12.5,
+        "budgetStamp": clock(T1, "tablet"),
+        "flag": true,
+    });
+    raw["archived"] = json!(true);
+    raw["archivedStamp"] = clock(T2, "tablet");
+    raw["deleted"] = json!(true);
+    raw["discarded"] = json!(clock(T1, "tablet"));
+    raw["restoredStamp"] = clock(T2, "tablet");
+    for (k, v) in future.as_object().unwrap() {
+        raw[k] = v.clone();
+    }
+    let new: Task = serde_json::from_value(raw.clone()).unwrap();
+    assert!(new.archived && new.archived_stamp == Some(stamped(T2, "tablet")));
+    assert_eq!(new.restored_stamp, Some(stamped(T2, "tablet")));
+    assert!(!new.is_discarded(), "the restore is later than the delete");
+    assert_eq!(
+        keys_of(&Value::Object(new.extra.clone().into_iter().collect())),
+        BTreeSet::from(["pinned", "budget", "budgetStamp", "flag"]),
+        "the future keys are the only ones left over"
+    );
+    assert_eq!(serde_json::to_value(&new).unwrap(), raw, "1.6 round trip");
+    assert_eq!(
+        serde_json::to_value(as_held_by_1_5(&new)).unwrap(),
+        raw,
+        "1.5 round trip"
+    );
+    let old = task_1_5();
+    for (x, y) in [(&old, &new), (&new, &old)] {
+        let by_1_6 = serde_json::to_value(merged_by_1_6(x, y)).unwrap();
+        let (by_1_5, read) = merged_by_1_5(x, y);
+        for written in [&by_1_6, &by_1_5] {
+            for (k, v) in future.as_object().unwrap() {
+                assert_eq!(&written[k], v, "{k}");
+            }
+            assert_eq!(written["archived"], json!(true));
+            assert_eq!(written["archivedStamp"], clock(T2, "tablet"));
+            assert_eq!(written["restoredStamp"], clock(T2, "tablet"));
+        }
+        assert_eq!(read, new);
+    }
+}
+
+/// With DESKTOP's clock moving and a 1.5 device's older copy in the folder the whole time: an archive made here is
+/// not undone by that copy, which holds no keys; once that device has read it and holds the archive in `extra`, an
+/// unarchive made here is not undone by it either, on any device, and a 1.5 build merging its copy with ours
+/// agrees. Nothing is written twice: the next cycle changes no byte.
+#[test]
+fn an_archive_and_an_unarchive_made_here_win_over_the_copies_a_1_5_device_kept() {
+    let (cloud, a, b) = two();
+    let (_, t) = a.task("Client", "Design");
+    a.s().start_task(&t).unwrap();
+    cloud.advance(600);
+    a.s().stop_task(&t).unwrap();
+    sync_all(&[&a, &b]);
+    let task_of = |d: &Device| d.s().file().data.tasks[&t].clone();
+    let written = |d: &Device| file_of(&cloud, &d.id())["data"]["tasks"][&t].clone();
+
+    // A 1.5 device has read the task, before anyone archives it.
+    plant_1_5_copy(&cloud, &a);
+    cloud.advance(60);
+    a.s().set_task_archived(&t, true).unwrap();
+    sync_all(&[&a, &b]);
+    for d in [&a, &b] {
+        assert!(task_of(d).archived, "{} still has the archive", d.name());
+        assert_eq!(written(d)["archived"], json!(true));
+    }
+    let archived = task_of(&a);
+
+    // It reads the archive and keeps it in `extra`; it hasn't read what comes next.
+    cloud.advance(60);
+    plant_1_5_copy(&cloud, &a);
+    let planted: DeviceFile = serde_json::from_slice(
+        &cloud
+            .latest(&FakeCloud::device_file_path(MAIN, OLD15))
+            .unwrap(),
+    )
+    .unwrap();
+    let kept = planted.data.tasks[&t].clone();
+    assert_eq!(kept, archived, "the copy holds the archive");
+    assert_eq!(as_held_by_1_5(&kept).extra["archived"], json!(true));
+
+    cloud.advance(60);
+    a.s().set_task_archived(&t, false).unwrap();
+    sync_all(&[&a, &b]);
+    for d in [&a, &b] {
+        let task = task_of(d);
+        assert!(!task.archived, "{} is unarchived", d.name());
+        assert!(task.archived_stamp > kept.archived_stamp);
+        assert!(written(d).get("archived").is_none());
+        assert!(written(d)["archivedStamp"].is_object());
+    }
+    let mine = task_of(&a);
+    let (_, read) = merged_by_1_5(&kept, &mine);
+    assert_eq!(read, mine, "a 1.5 build merging the two agrees");
+    let before = written(&a);
+    sync_all(&[&a, &b]);
+    assert_eq!(written(&a), before, "settled");
+    assert_eq!(task_of(&b), mine);
 }

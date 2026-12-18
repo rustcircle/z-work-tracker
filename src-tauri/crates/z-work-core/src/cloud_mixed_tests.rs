@@ -3,22 +3,29 @@
 //! it after reading Studio's: renamed task, a tag taken off it, half an hour on a subtask, and no `subtaskTags`, which
 //! 1.3.3 drops. Office PC's edit of the task's tags is later than every clock in Studio's file, so a merge that let the
 //! task's clocks decide the subtasks' tags would lose them here.
+//!
+//! The `c4_` tests run the same folder through 1.6's own keys (plan C4): a task archived by hand, and what 1.4 and 1.3.3
+//! make of it. 1.4 keeps the keys it doesn't know and merges them by their clocks; 1.3.3 drops them.
 
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::cloud_roundtrip_tests::{MappedIo, copy_tree, device_path, fixture, lock, read_device};
 use crate::merge::merge;
 use crate::model::{DeviceFile, SyncProvider, SyncTarget, Task};
 use crate::persist::MAIN_FILE;
+use crate::scenario_versions_tests::{
+    ADDED_IN_1_6, KEYS_OF_1_5, as_held_by_1_5, assert_has_no_new_key, merged_by_1_5,
+};
 use crate::service::Service;
 use crate::subtasks::EffectiveTags;
 use crate::sync::run_cycle_within;
-use crate::time::ManualClock;
+use crate::testkit::tinput;
+use crate::time::{ManualClock, Ts};
 
 const VIRTUAL_ROOT: &str = "/cloud/OneDrive";
 const FOLDER: &str = "cloud-1.4.0-mixed";
@@ -106,6 +113,20 @@ impl Run {
             cloud,
             _dir: dir,
         }
+    }
+
+    /// Another read and write of the folder, as the next sync does. Whether the merge changed what Studio holds.
+    fn cycle(&self) -> bool {
+        let io = MappedIo {
+            virtual_root: PathBuf::from(VIRTUAL_ROOT),
+            real: self.cloud.path().to_path_buf(),
+        };
+        let changed = run_cycle_within(&self.svc, &io, LIMIT);
+        assert_eq!(
+            lock(&self.svc).target_status_mut(VIRTUAL_ROOT).last_error,
+            None
+        );
+        changed
     }
 
     fn task(&self) -> Task {
@@ -275,4 +296,191 @@ fn c1_a_tag_taken_off_the_task_on_1_3_3_drops_out_of_the_subtasks_that_held_it()
     let tags = EffectiveTags::of(&back);
     assert_eq!(tags.of_subtask(Some(&copy)), ["tag-admin"]);
     assert_eq!(tags.of_subtask(Some(&wire)), ["tag-concept"]);
+}
+
+// 1.6's archive in a folder 1.4 and 1.3.3 share (plan C4).
+
+/// A second 1.4 computer, which reads Studio's file and writes its own.
+const LAPTOP_14: &str = "1a2b3c4d-0000-4000-8000-0000000000a4";
+/// A later version's computer.
+const TABLET_17: &str = "1a2b3c4d-0000-4000-8000-0000000000b7";
+
+fn raw_file(run: &Run, id: &str) -> Value {
+    serde_json::from_slice(&run.written(id).1).unwrap()
+}
+
+fn raw_tasks(file: &Value) -> Vec<(&str, &Value)> {
+    file["data"]["tasks"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(id, t)| (id.as_str(), t))
+        .collect()
+}
+
+/// Studio's written file as another computer's, its tasks edited by `edit`.
+fn plant(run: &Run, id: &str, name: &str, edit: impl Fn(&mut Task)) {
+    let (mut file, _) = run.written(STUDIO);
+    file.device_id = id.to_owned();
+    file.device_name = name.to_owned();
+    file.data.tasks.values_mut().for_each(edit);
+    fs::write(
+        device_path(run.cloud.path(), id),
+        serde_json::to_vec(&file).unwrap(),
+    )
+    .unwrap();
+}
+
+/// Studio reads the folder with the 1.4 task in it, archives it and writes the folder again: the archive is two new keys
+/// on that task and nothing else changes in the file, the task 1.4 gave subtask tags keeps them, and a task nobody
+/// archived is written with the keys 1.4 wrote, before and after. Office PC's file is nobody's to write but its own, and
+/// the copy it wrote on 1.3.3, without the keys and with the clocks of before the archive, doesn't undo it in any cycle.
+#[test]
+fn c4_a_folder_synced_with_one_archived_task_writes_the_others_with_no_new_keys() {
+    let (_, office_bytes) = read_device(&fixture(FOLDER), OFFICE);
+    let run = Run::studio();
+    let task = run.task();
+    let project = task.project_id.clone();
+    let first = raw_file(&run, STUDIO);
+    for (_, t) in raw_tasks(&first) {
+        assert_has_no_new_key(t);
+    }
+    let other = lock(&run.svc)
+        .create_task(&tinput("Second task", &project))
+        .unwrap();
+    run.cycle();
+    assert!(!run.task().archived);
+
+    lock(&run.svc).set_task_archived(&task.id, true).unwrap();
+    run.cycle();
+    run.cycle();
+    let file = raw_file(&run, STUDIO);
+    assert_eq!(file["schemaVersion"], json!(2));
+    assert_eq!(file["data"]["tasks"].as_object().unwrap().len(), 2);
+    let archived = &file["data"]["tasks"][&task.id];
+    assert_eq!(archived["archived"], json!(true));
+    assert!(archived["archivedStamp"]["at"].is_string());
+    assert!(archived.get("restoredStamp").is_none());
+    let extra: Vec<_> = archived
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|k| !KEYS_OF_1_5.contains(&k.as_str()))
+        .collect();
+    assert_eq!(
+        extra,
+        ["archived", "archivedStamp"],
+        "the archive's two keys"
+    );
+    assert_eq!(
+        archived["name"],
+        json!(RENAMED),
+        "Office PC's rename is still in"
+    );
+    assert_eq!(
+        archived["subtaskTags"].as_object().unwrap().len(),
+        3,
+        "and 1.4's subtask tags"
+    );
+    let untouched = &file["data"]["tasks"][&other];
+    assert_has_no_new_key(untouched);
+    for key in ADDED_IN_1_6 {
+        assert!(untouched.get(key).is_none(), "{key}");
+    }
+    assert_eq!(
+        file["data"].as_object().unwrap().len(),
+        15,
+        "no collection of 1.6's own"
+    );
+    let on_this_build = run.task();
+    assert!(on_this_build.archived && on_this_build.is_live());
+    assert_eq!(
+        fs::read(device_path(run.cloud.path(), OFFICE)).unwrap(),
+        office_bytes,
+        "nobody writes Office PC's file but Office PC"
+    );
+}
+
+/// A 1.4 computer reads Studio's archive and writes it back, in `extra`, as it came. Studio then unarchives: the older
+/// archive in that file doesn't bring it back, in this cycle or the next, and a 1.4 build merging the two files agrees.
+#[test]
+fn c4_an_unarchive_beats_the_archive_a_1_4_computer_kept() {
+    let run = Run::studio();
+    let task = run.task();
+    lock(&run.svc).set_task_archived(&task.id, true).unwrap();
+    run.cycle();
+    let archived = run.task();
+    assert!(archived.archived);
+    let read_by_1_4 = |t: &mut Task| {
+        let before = serde_json::to_value(&*t).unwrap();
+        *t = as_held_by_1_5(t);
+        assert_eq!(
+            serde_json::to_value(&*t).unwrap(),
+            before,
+            "1.4 writes the keys back as they came"
+        );
+    };
+    plant(&run, LAPTOP_14, "Laptop (1.4)", read_by_1_4);
+    assert!(!run.cycle(), "reading its copy changes nothing");
+    assert!(run.task().archived);
+    let kept = {
+        let (file, _) = read_device(run.cloud.path(), LAPTOP_14);
+        file.data.tasks[&task.id].clone()
+    };
+    assert!(kept.archived);
+
+    lock(&run.svc).set_task_archived(&task.id, false).unwrap();
+    run.cycle();
+    let unarchived = run.task();
+    assert!(!unarchived.archived && unarchived.archived_stamp > kept.archived_stamp);
+    let file = raw_file(&run, STUDIO);
+    let t = &file["data"]["tasks"][&task.id];
+    assert!(
+        t.get("archived").is_none(),
+        "the unarchive is the clock alone"
+    );
+    assert!(t["archivedStamp"]["at"].is_string());
+    let (_, read) = merged_by_1_5(&kept, &unarchived);
+    assert_eq!(read, unarchived, "1.4 merging the copies agrees");
+    let settled = run.written(STUDIO).1;
+    run.cycle();
+    assert_eq!(
+        run.written(STUDIO).1,
+        settled,
+        "the next cycle writes the same file"
+    );
+    assert!(!run.task().archived);
+}
+
+/// A key from a later version, beside an archive made on that version's computer, comes through Studio's merge and
+/// back out unchanged with the archive, and stays through the next cycle.
+#[test]
+fn c4_a_later_versions_key_beside_the_archive_comes_through_the_folder_unchanged() {
+    let run = Run::studio();
+    let task = run.task();
+    let future = json!({"pinned": {"slot": 3, "tags": ["a", {"b": null}]}, "pinnedStamp": {"at": "2026-03-03T11:00:00Z", "by": TABLET_17}});
+    let stamp = |at: &str| crate::model::Stamp {
+        at: Ts::parse(at).unwrap(),
+        by: TABLET_17.to_owned(),
+    };
+    plant(&run, TABLET_17, "Tablet (1.7)", |t| {
+        t.archived = true;
+        t.archived_stamp = Some(stamp("2026-03-03T11:00:00Z"));
+        for (k, v) in future.as_object().unwrap() {
+            t.extra.insert(k.clone(), v.clone());
+        }
+    });
+    assert!(run.cycle(), "the tablet's archive and key arrived");
+    let mine = run.task();
+    assert!(mine.archived);
+    let file = raw_file(&run, STUDIO);
+    let t = &file["data"]["tasks"][&task.id];
+    for (k, v) in future.as_object().unwrap() {
+        assert_eq!(&t[k], v, "{k}");
+    }
+    assert_eq!(t["archived"], json!(true));
+    assert_eq!(t["name"], json!(RENAMED));
+    let settled = run.written(STUDIO).1;
+    run.cycle();
+    assert_eq!(run.written(STUDIO).1, settled);
 }

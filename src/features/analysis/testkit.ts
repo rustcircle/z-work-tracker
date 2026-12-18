@@ -71,6 +71,7 @@ export function mkSnapshot(spec: Spec): Snapshot {
         subtasks: (t.subtasks ?? []).map((i) => ({ id: i.id, text: i.text, checked: false, secs: 0, tags: i.tags ?? null })),
       }),
     ),
+    recentlyDeleted: [],
     segments: (spec.segs ?? []).map(([taskId, start, end, o]): Segment => {
       n += 1;
       const piece: Segment = { id: `s${n}`, taskId, deviceId: o?.kind === 'billablePause' ? '' : 'dev', start, end, provisionalEnd: null };

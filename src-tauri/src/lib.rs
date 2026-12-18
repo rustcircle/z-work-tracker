@@ -526,6 +526,43 @@ fn delete_task(app: AppHandle, core: CoreState<'_>, id: String) -> CmdResult<Sna
 }
 
 #[tauri::command(async)]
+fn set_task_archived(
+    app: AppHandle,
+    core: CoreState<'_>,
+    id: String,
+    archived: bool,
+) -> CmdResult<Snapshot> {
+    Ok(core.change(&app, |s| s.set_task_archived(&id, archived))?.1)
+}
+
+/// How many tasks `archive_tasks_before` archived, with the data as it is then.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchiveBeforeReply {
+    snapshot: Snapshot,
+    count: usize,
+}
+
+/// `before` is the instant the page works out as the local midnight of the chosen day. A missing one is refused as
+/// any that is not a time is (`validation`), not as a malformed call.
+#[tauri::command(async)]
+fn archive_tasks_before(
+    app: AppHandle,
+    core: CoreState<'_>,
+    before: Option<String>,
+) -> CmdResult<ArchiveBeforeReply> {
+    let before = before.unwrap_or_default();
+    let (count, snapshot) = core.change(&app, |s| s.archive_tasks_before(&before))?;
+    Ok(ArchiveBeforeReply { snapshot, count })
+}
+
+/// Brings back a task deleted in the last 32 days, as "Recently deleted" lists them.
+#[tauri::command(async)]
+fn restore_task(app: AppHandle, core: CoreState<'_>, id: String) -> CmdResult<Snapshot> {
+    Ok(core.change(&app, |s| s.restore_task(&id))?.1)
+}
+
+#[tauri::command(async)]
 fn start_task(app: AppHandle, core: CoreState<'_>, id: String) -> CmdResult<TransitionResult> {
     let (t, snapshot) = core.change(&app, |s| s.start_task(&id))?;
     Ok(TransitionResult {
@@ -2143,6 +2180,9 @@ pub fn run() {
         patch_task,
         delete_draft,
         delete_task,
+        set_task_archived,
+        archive_tasks_before,
+        restore_task,
         start_task,
         resume_task,
         pause_task,
@@ -2233,6 +2273,9 @@ pub fn run() {
         patch_task,
         delete_draft,
         delete_task,
+        set_task_archived,
+        archive_tasks_before,
+        restore_task,
         start_task,
         resume_task,
         pause_task,
