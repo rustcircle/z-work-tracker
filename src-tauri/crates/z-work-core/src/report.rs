@@ -1026,16 +1026,8 @@ pub(crate) mod tests {
             let only = src.narrowed(UTC, &[entry(&t, "2026-03-01")]).unwrap();
             assert_eq!(only.rows(UTC)[0].subtasks, "[x] Subtask of another day");
 
-            let dir = tempfile::tempdir().unwrap();
-            let zip = dir.path().join("x.xlsx");
-            std::fs::write(&zip, crate::xlsx::build(&src, &request).unwrap()).unwrap();
-            let out = std::process::Command::new("unzip")
-                .arg("-p")
-                .arg(&zip)
-                .arg("xl/sharedStrings.xml")
-                .output()
-                .unwrap();
-            let strings = String::from_utf8_lossy(&out.stdout);
+            let book = crate::xlsx::build(&src, &request).unwrap();
+            let strings = crate::xlsx::tests::zip_text(&book, Some("xl/sharedStrings.xml"));
             assert!(strings.contains("[x] Subtask of another day"));
             assert!(strings.contains("Time and money on every sheet cover those entries only."));
             assert!(strings.contains("full subtask list and ticks as of the export"));
@@ -1171,23 +1163,12 @@ pub(crate) mod tests {
         #[test]
         fn a_period_workbook_has_its_about_sheet_and_analysis_of_that_period() {
             let (src, _, _) = world();
-            let dir = tempfile::tempdir().unwrap();
-            let zip = dir.path().join("p.xlsx");
             let bytes = crate::xlsx::build(
                 &src,
                 &period_request(period("2026-03-01", "2026-03-02", &[])),
             )
             .unwrap();
-            std::fs::write(&zip, bytes).unwrap();
-            let read = |part: &str| {
-                let out = std::process::Command::new("unzip")
-                    .arg("-p")
-                    .arg(&zip)
-                    .arg(part)
-                    .output()
-                    .unwrap();
-                String::from_utf8_lossy(&out.stdout).into_owned()
-            };
+            let read = |part: &str| crate::xlsx::tests::zip_text(&bytes, Some(part));
             let book = read("xl/workbook.xml");
             assert!(book.contains("About this export"));
             assert!(!book.contains("About this selection"));

@@ -872,15 +872,88 @@ pub(crate) mod tests {
         (src, req)
     }
 
-    pub fn unzip_all(bytes: &[u8], dir: &std::path::Path) -> String {
-        let zip = dir.join("x.xlsx");
-        std::fs::write(&zip, bytes).unwrap();
-        let out = std::process::Command::new("unzip")
-            .arg("-p")
-            .arg(&zip)
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).into_owned()
+    /// Every entry of a zip archive, with its name and bytes, in the order of its central directory. Read in-process,
+    /// as the Windows runners have no `unzip`. Like `unzip -t`, it fails on bytes before the archive, on a local header
+    /// that differs from the central directory, and on an entry whose data, read to its end, does not have the CRC-32
+    /// (the zip crate checks it) or the size the directory gives. An entry that fails is named first in the error.
+    pub fn zip_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+        let mut archive =
+            zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+        if archive.offset() != 0 {
+            return Err(format!("{} bytes before the archive", archive.offset()));
+        }
+        archive
+            .validate_header_consistency()
+            .map_err(|e| e.to_string())?;
+        let mut entries = Vec::with_capacity(archive.len());
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).map_err(|e| format!("entry {i}: {e}"))?;
+            let name = entry
+                .name()
+                .map_err(|e| format!("entry {i}: {e}"))?
+                .into_owned();
+            let mut data = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut data)
+                .map_err(|e| format!("{name}: {e}"))?;
+            if u64::try_from(data.len()) != Ok(entry.size()) {
+                return Err(format!(
+                    "{name}: {} bytes, where the directory says {}",
+                    data.len(),
+                    entry.size()
+                ));
+            }
+            entries.push((name, data));
+        }
+        Ok(entries)
+    }
+
+    /// The text `unzip -p` prints for an archive: the bytes of every entry, or of `member` alone, one after another in
+    /// the order of the central directory, read as UTF-8 with invalid bytes replaced. Panics on an archive that
+    /// [`zip_entries`] finds unsound and on a member the archive lacks.
+    pub fn zip_text(bytes: &[u8], member: Option<&str>) -> String {
+        let entries = zip_entries(bytes).unwrap_or_else(|e| panic!("not a sound archive: {e}"));
+        if let Some(wanted) = member {
+            assert!(
+                entries.iter().any(|(name, _)| name == wanted),
+                "no {wanted} in the archive"
+            );
+        }
+        let printed: Vec<u8> = entries
+            .into_iter()
+            .filter(|(name, _)| member.is_none_or(|wanted| wanted == name))
+            .flat_map(|(_, data)| data)
+            .collect();
+        String::from_utf8_lossy(&printed).into_owned()
+    }
+
+    /// The soundness check is not a formality: a first entry whose data lacks the CRC-32 that all its headers give,
+    /// and bytes before the archive, both fail it, as they fail `unzip -t`.
+    #[test]
+    fn a_wrong_crc_or_bytes_before_the_archive_fail_the_soundness_check() {
+        let (src, req) = sample();
+        let good = build(&src, &req).unwrap();
+        let entries = zip_entries(&good).unwrap();
+        let first = &entries[0].0;
+
+        let crc = zip::ZipArchive::new(std::io::Cursor::new(&good))
+            .unwrap()
+            .by_index(0)
+            .unwrap()
+            .crc32();
+        // Every copy (central directory, and local header or data descriptor), so the headers still agree.
+        let mut bad = good.clone();
+        let mut at = 0;
+        while let Some(found) = bad[at..].windows(4).position(|w| w == crc.to_le_bytes()) {
+            at += found;
+            bad[at..at + 4].copy_from_slice(&(crc ^ 1).to_le_bytes());
+            at += 4;
+        }
+        let failed = zip_entries(&bad).unwrap_err();
+        assert!(failed.starts_with(&format!("{first}: ")), "{failed}");
+
+        let mut prefixed = b"junk".to_vec();
+        prefixed.extend_from_slice(&good);
+        assert!(zip_entries(&prefixed).is_err());
     }
 
     #[test]
@@ -906,8 +979,7 @@ pub(crate) mod tests {
         let (src, mut req) = sample();
         req.include_earnings = false;
         let bytes = build(&src, &req).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let all = unzip_all(&bytes, dir.path());
+        let all = zip_text(&bytes, None);
         assert!(all.contains("Labor by project"));
         for needle in [
             "EUR",
@@ -949,19 +1021,17 @@ pub(crate) mod tests {
             ]},
         ]});
         let bytes = build(&src, &req).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let all = unzip_all(&bytes, dir.path());
+        let all = zip_text(&bytes, None);
         assert!(
             all.contains("1. Call Anna about the invoice\n2. Send the file"),
             "the cell holds one line per item, each with its words apart"
         );
         assert!(!all.contains("Annaabout") && !all.contains("Sendthe"));
-        let sound = std::process::Command::new("unzip")
-            .arg("-t")
-            .arg(dir.path().join("x.xlsx"))
-            .output()
-            .unwrap();
-        assert!(sound.status.success(), "the workbook is a sound archive");
+        assert_eq!(
+            zip_entries(&bytes).map(|_| ()),
+            Ok(()),
+            "the workbook is a sound archive"
+        );
     }
 
     #[test]

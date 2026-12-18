@@ -31,6 +31,9 @@ winreg = "0.56"
 [dev-dependencies]
 proptest = "1"
 tempfile = "3"
+# The tests read the workbooks they build in-process, as the Windows runners have no unzip. Same version and features
+# as rust_xlsxwriter's, so nothing new is built.
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 [lints]
 workspace = true

@@ -3109,15 +3109,7 @@ mod tests {
             period: None,
         };
         let bytes = xlsx::build(&full, &request).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let zip = dir.path().join("x.xlsx");
-        std::fs::write(&zip, &bytes).unwrap();
-        let out = std::process::Command::new("unzip")
-            .arg("-p")
-            .arg(&zip)
-            .output()
-            .unwrap();
-        let all = String::from_utf8_lossy(&out.stdout);
+        let all = xlsx::tests::zip_text(&bytes, None);
         for wanted in [
             "About this selection",
             "KPI summary",
@@ -3167,15 +3159,7 @@ mod tests {
             period: None,
         };
         let bytes = xlsx::build(&full, &request).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let zip = dir.path().join("x.xlsx");
-        std::fs::write(&zip, &bytes).unwrap();
-        let out = std::process::Command::new("unzip")
-            .arg("-p")
-            .arg(&zip)
-            .output()
-            .unwrap();
-        let all = String::from_utf8_lossy(&out.stdout);
+        let all = xlsx::tests::zip_text(&bytes, None);
         assert!(!all.contains("LeakEvening"), "a shift of the day left out");
         assert!(all.contains("0:40:00"), "the selected part's own split");
     }

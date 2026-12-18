@@ -870,8 +870,7 @@ mod tests {
             },
         )
         .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let sheets = crate::xlsx::tests::unzip_all(&book, dir.path());
+        let sheets = crate::xlsx::tests::zip_text(&book, None);
         for (cur, cents) in want {
             assert_eq!(
                 excel_total(&sheets, cur),

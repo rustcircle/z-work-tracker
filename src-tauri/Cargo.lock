@@ -5238,6 +5238,7 @@ dependencies = [
  "ttf-parser",
  "uuid",
  "winreg",
+ "zip",
 ]
 
 [[package]]
